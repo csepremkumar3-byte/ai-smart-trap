@@ -41,6 +41,11 @@ def get_db():
     conn.row_factory = sqlite3.Row
     return conn
 
+def get_ist_now():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+
+PRIMARY_TRAP_ID = "IMAI036CICR0120"
+
 def init_db():
     with get_db() as conn:
         cursor = conn.cursor()
@@ -75,6 +80,9 @@ def init_db():
                 moths INTEGER DEFAULT 0
             )
         ''')
+        # Keep only the active physical field trap card (IMAI036CICR0120)
+        cursor.execute("DELETE FROM traps WHERE id != ?", (PRIMARY_TRAP_ID,))
+        cursor.execute("DELETE FROM readings_history WHERE trap_id != ?", (PRIMARY_TRAP_ID,))
         conn.commit()
 
 init_db()
@@ -82,7 +90,7 @@ init_db()
 def log_raw_request(source: str, query: str, headers: dict, body_preview: str):
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
-            t = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            t = get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
             f.write(f"[{t}] [{source}] Query: {query} | Headers: {json.dumps(headers)} | Body: {body_preview}\n")
     except Exception:
         pass
@@ -106,22 +114,25 @@ async def universal_trap_upload(request: Request):
     2. /Mycamera.aspx (Native Raspberry Pi camera upload from imiot.py: multipart 'image')
     3. /api/upload (Modern REST API)
     """
-    now = datetime.datetime.now()
+    now = get_ist_now()
     timestamp_str = now.strftime("%d-%m-%Y %H:%M:%S")
     file_timestamp = now.strftime("%Y%m%d_%H%M%S")
 
-    # Extract all possible query parameters (including Indianmark native C, C1, C2, C3, C4)
+    # Extract all possible query parameters (case-insensitive + Indianmark native C, C1, C2, C3, C4)
     qp = dict(request.query_params)
+    qp_lower = {k.lower(): v for k, v in qp.items()}
     raw_query = str(request.url.query)
 
     trap_id = (
         qp.get("C")
         or qp.get("C&")
         or qp.get("")
-        or qp.get("sn")
-        or qp.get("trap_id")
-        or qp.get("id")
-        or qp.get("device_sn")
+        or qp_lower.get("sn")
+        or qp_lower.get("trap_id")
+        or qp_lower.get("id")
+        or qp_lower.get("did")
+        or qp_lower.get("device_sn")
+        or qp_lower.get("deviceid")
     )
 
     # Parse Indianmark ?C&=DEVICEID syntax directly from raw query
@@ -133,12 +144,12 @@ async def universal_trap_upload(request: Request):
         except Exception:
             pass
 
-    device_sn = qp.get("device_sn") or trap_id
-    temp = qp.get("C1") or qp.get("temp") or qp.get("temperature") or qp.get("t")
-    humidity = qp.get("C2") or qp.get("humidity") or qp.get("hum") or qp.get("h")
-    pressure = qp.get("C3") or qp.get("pressure") or qp.get("press") or qp.get("p")
-    battery = qp.get("C4") or qp.get("battery") or qp.get("bat") or qp.get("b")
-    moths = qp.get("moths") or qp.get("count") or 0
+    device_sn = qp_lower.get("device_sn") or qp_lower.get("sn") or trap_id
+    temp = qp.get("C1") or qp_lower.get("c1") or qp_lower.get("temp") or qp_lower.get("temperature") or qp_lower.get("t")
+    humidity = qp.get("C2") or qp_lower.get("c2") or qp_lower.get("humidity") or qp_lower.get("hum") or qp_lower.get("h")
+    pressure = qp.get("C3") or qp_lower.get("c3") or qp_lower.get("pressure") or qp_lower.get("press") or qp_lower.get("p")
+    battery = qp.get("C4") or qp_lower.get("c4") or qp_lower.get("battery") or qp_lower.get("bat") or qp_lower.get("b")
+    moths = qp_lower.get("moths") or qp_lower.get("count")
 
     image_rel_url = None
     content_type = request.headers.get("content-type", "")
@@ -147,31 +158,31 @@ async def universal_trap_upload(request: Request):
     if "application/json" in content_type:
         try:
             body = await request.json()
-            trap_id = body.get("trap_id") or body.get("sn") or body.get("id") or trap_id or "DEMO-TRAP-01"
-            device_sn = body.get("device_sn") or body.get("sn") or device_sn or trap_id or "IMAI036DEMO001"
-            temp = body.get("temp") or body.get("temperature") or temp
-            humidity = body.get("humidity") or body.get("hum") or humidity
-            pressure = body.get("pressure") or body.get("press") or pressure
-            battery = body.get("battery") or body.get("bat") or battery
-            moths = body.get("moths") or body.get("count") or moths
+            trap_id = body.get("trap_id") or body.get("sn") or body.get("id") or trap_id
+            device_sn = body.get("device_sn") or body.get("sn") or device_sn or trap_id
+            temp = body.get("temp") if body.get("temp") is not None else (body.get("temperature") if body.get("temperature") is not None else temp)
+            humidity = body.get("humidity") if body.get("humidity") is not None else (body.get("hum") if body.get("hum") is not None else humidity)
+            pressure = body.get("pressure") if body.get("pressure") is not None else (body.get("press") if body.get("press") is not None else pressure)
+            battery = body.get("battery") if body.get("battery") is not None else (body.get("bat") if body.get("bat") is not None else battery)
+            moths = body.get("moths") if body.get("moths") is not None else (body.get("count") if body.get("count") is not None else moths)
 
             base64_img = body.get("image") or body.get("photo") or body.get("file") or body.get("img")
             if base64_img and isinstance(base64_img, str):
                 if "," in base64_img:
                     base64_img = base64_img.split(",", 1)[1]
-                filename = f"trap_{trap_id}_{file_timestamp}.jpg"
+                filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
                 filepath = os.path.join(UPLOADS_DIR, filename)
                 with open(filepath, "wb") as f:
                     f.write(base64.b64decode(base64_img))
                 image_rel_url = f"/uploads/{filename}"
-            log_raw_request("JSON", str(qp), dict(request.headers), str(body)[:200])
-        except Exception as e:
+            log_raw_request("JSON", raw_query or str(qp), dict(request.headers), str(body)[:200])
+        except Exception:
             pass
     elif "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
         try:
             form = await request.form()
-            trap_id = form.get("trap_id") or form.get("sn") or form.get("device_sn") or form.get("id") or trap_id or "DEMO-TRAP-01"
-            device_sn = form.get("device_sn") or form.get("sn") or device_sn or trap_id or "IMAI036DEMO001"
+            trap_id = form.get("trap_id") or form.get("sn") or form.get("device_sn") or form.get("id") or trap_id
+            device_sn = form.get("device_sn") or form.get("sn") or device_sn or trap_id
             temp = form.get("temp") or form.get("temperature") or form.get("t") or temp
             humidity = form.get("humidity") or form.get("hum") or form.get("h") or humidity
             pressure = form.get("pressure") or form.get("press") or form.get("p") or pressure
@@ -186,63 +197,72 @@ async def universal_trap_upload(request: Request):
                     if orig_base and ("CICR" in orig_base or "IM" in orig_base or "TRAP" in orig_base):
                         trap_id = orig_base
                         device_sn = orig_base
-                    clean_filename = f"trap_{trap_id}_{file_timestamp}.jpg"
+                    clean_filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
                     filepath = os.path.join(UPLOADS_DIR, clean_filename)
                     with open(filepath, "wb") as buffer:
                         shutil.copyfileobj(val.file, buffer)
                     image_rel_url = f"/uploads/{clean_filename}"
                     break
-            log_raw_request("FORM", str(qp), dict(request.headers), str(form.keys())[:200])
-        except Exception as e:
+            log_raw_request("FORM", raw_query or str(qp), dict(request.headers), str(form.keys())[:200])
+        except Exception:
             pass
     else:
-        # Check raw body (some cameras post raw JPEG directly in body)
+        # Plain GET / raw POST from ESP8266 or camera
         raw_bytes = await request.body()
         if raw_bytes and len(raw_bytes) > 100:
             if raw_bytes[:3] == b'\xff\xd8\xff' or raw_bytes[:4] == b'\x89PNG':
-                trap_id = trap_id or "DEMO-TRAP-01"
-                clean_filename = f"trap_{trap_id}_{file_timestamp}.jpg"
+                clean_filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
                 filepath = os.path.join(UPLOADS_DIR, clean_filename)
                 with open(filepath, "wb") as f:
                     f.write(raw_bytes)
                 image_rel_url = f"/uploads/{clean_filename}"
-            log_raw_request("RAW_BYTES", str(qp), dict(request.headers), f"Length: {len(raw_bytes)}")
+            log_raw_request("RAW_BYTES", raw_query or str(qp), dict(request.headers), f"Length: {len(raw_bytes)}")
+        else:
+            log_raw_request(request.method, f"{request.url.path}?{raw_query}", dict(request.headers), "")
 
-    # Fallbacks and type conversions
-    trap_id = str(trap_id or "DEMO-TRAP-01")
-    device_sn = str(device_sn or trap_id)
+    # Normalize all telemetry & camera uploads for this hardware unit onto PRIMARY_TRAP_ID
+    known_aliases = {"", "None", "DEMO-TRAP-01", "IMAI036CICRH0120", "IMAI036CICR0120", "IMAI036CICRH0002"}
+    if not trap_id or str(trap_id).strip() in known_aliases:
+        trap_id = PRIMARY_TRAP_ID
+    else:
+        trap_id = str(trap_id).strip()
+    device_sn = PRIMARY_TRAP_ID if trap_id == PRIMARY_TRAP_ID else str(device_sn or trap_id)
 
-    try:
-        temp_val = float(temp) if temp is not None else 28.5
-    except (ValueError, TypeError):
-        temp_val = 28.5
+    def parse_float_opt(val):
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            return None
 
-    try:
-        humidity_val = float(humidity) if humidity is not None else 65.0
-    except (ValueError, TypeError):
-        humidity_val = 65.0
+    def parse_int_opt(val):
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return None
 
-    try:
-        pressure_val = float(pressure) if pressure is not None else 1012.0
-    except (ValueError, TypeError):
-        pressure_val = 1012.0
+    temp_val = parse_float_opt(temp)
+    humidity_val = parse_float_opt(humidity)
+    pressure_val = parse_float_opt(pressure)
+    battery_val = parse_float_opt(battery)
+    moths_val = parse_int_opt(moths)
 
-    try:
-        battery_val = float(battery) if battery is not None else 95.0
-    except (ValueError, TypeError):
-        battery_val = 95.0
-
-    try:
-        moths_val = int(moths) if moths is not None else 0
-    except (ValueError, TypeError):
-        moths_val = 0
-
-    if not image_rel_url:
-        image_rel_url = "/trap-inspection-images/inspection-01.jpeg"
-
-    # Save to SQLite Database
+    # Save to SQLite Database without overwriting real weather on photo-only uploads (or vice versa)
     with get_db() as conn:
         cursor = conn.cursor()
+        cursor.execute("SELECT temp, humidity, pressure, battery, image_url, moths FROM traps WHERE id = ?", (trap_id,))
+        existing = cursor.fetchone()
+
+        final_temp = temp_val if temp_val is not None else (existing["temp"] if existing and existing["temp"] is not None else 0.0)
+        final_humidity = humidity_val if humidity_val is not None else (existing["humidity"] if existing and existing["humidity"] is not None else 0.0)
+        final_pressure = pressure_val if pressure_val is not None else (existing["pressure"] if existing and existing["pressure"] is not None else 0.0)
+        final_battery = battery_val if battery_val is not None else (existing["battery"] if existing and existing["battery"] is not None else 0.0)
+        final_moths = moths_val if moths_val is not None else (existing["moths"] if existing and existing["moths"] is not None else 0)
+        final_image = image_rel_url if image_rel_url else (existing["image_url"] if existing and existing["image_url"] else "/trap-inspection-images/inspection-01.jpeg")
+
         cursor.execute('''
             INSERT INTO traps (id, device_sn, full_name, district, state, temp, humidity, pressure, battery, issue, last_sync, image_url, moths, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -253,7 +273,7 @@ async def universal_trap_upload(request: Request):
                 battery=excluded.battery,
                 issue='None',
                 last_sync=excluded.last_sync,
-                image_url=CASE WHEN excluded.image_url LIKE '/uploads/%' THEN excluded.image_url ELSE COALESCE(traps.image_url, excluded.image_url) END,
+                image_url=excluded.image_url,
                 moths=excluded.moths,
                 status='Active'
         ''', (
@@ -262,21 +282,21 @@ async def universal_trap_upload(request: Request):
             f"Field Trap - {trap_id}",
             "Hisar",
             "Haryana",
-            temp_val,
-            humidity_val,
-            pressure_val,
-            battery_val,
+            final_temp,
+            final_humidity,
+            final_pressure,
+            final_battery,
             "None",
             timestamp_str,
-            image_rel_url,
-            moths_val,
+            final_image,
+            final_moths,
             "Active"
         ))
 
         cursor.execute('''
             INSERT INTO readings_history (trap_id, temp, humidity, pressure, battery, image_url, timestamp, moths)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (trap_id, temp_val, humidity_val, pressure_val, battery_val, image_rel_url, timestamp_str, moths_val))
+        ''', (trap_id, final_temp, final_humidity, final_pressure, final_battery, final_image, timestamp_str, final_moths))
         conn.commit()
 
     # Returns response containing OK, SUCCESS, and 1 to satisfy any firmware check
@@ -313,6 +333,15 @@ def get_trap_detail(trap_id: str):
         data = dict(row)
         data["history"] = history
         return data
+
+@app.delete("/api/traps/{trap_id}")
+def delete_trap(trap_id: str):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM traps WHERE id = ?", (trap_id,))
+        cursor.execute("DELETE FROM readings_history WHERE trap_id = ?", (trap_id,))
+        conn.commit()
+    return {"status": "deleted", "trap_id": trap_id}
 
 @app.get("/api/logs")
 def view_incoming_logs():

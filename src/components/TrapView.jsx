@@ -1,5 +1,4 @@
 import React, { useState, useMemo } from 'react';
-import { TRAPS_DATA } from '../data/mockData';
 import TrapModal from './TrapModal';
 
 export default function TrapView({ initialDistrictFilter = 'All', currentUserRole }) {
@@ -14,10 +13,9 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
   const [selectedIssue, setSelectedIssue] = useState('All');
   const [selectedDate, setSelectedDate] = useState('Today');
   const [activeModalTrap, setActiveModalTrap] = useState(null);
-  const [trapsList, setTrapsList] = useState(TRAPS_DATA);
-  const [rawLiveTraps, setRawLiveTraps] = useState([]);
+  const [trapsList, setTrapsList] = useState([]);
 
-  // Poll /api/traps every 5 seconds for live trap uploads from ESP32 / demo traps
+  // Poll /api/traps every 5 seconds for live trap uploads (IMAI036CICR0120)
   React.useEffect(() => {
     let isMounted = true;
     const fetchLiveTraps = async () => {
@@ -26,43 +24,33 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         if (!res.ok) return;
         const data = await res.json();
         if (data && Array.isArray(data.traps) && isMounted) {
-          setRawLiveTraps(data.traps);
-        }
-        if (data && Array.isArray(data.traps) && data.traps.length > 0 && isMounted) {
-          setTrapsList((prev) => {
-            // Map live traps into fully-featured demo trap cards
-            const liveTrapsCards = data.traps.map((lt) => ({
-              id: lt.id,
-              fullName: lt.full_name || `Live Field Trap - ${lt.id}`,
-              district: lt.district || 'Hisar',
-              state: lt.state || 'Haryana',
-              moths: lt.moths !== undefined && lt.moths !== null ? lt.moths : 0,
-              risk: (lt.moths || 0) >= 8 ? 'High' : 'Low',
-              status: lt.status || 'Active',
-              issue: lt.issue || 'None',
-              temp: String(lt.temp !== null && lt.temp !== undefined ? lt.temp : '28.5'),
-              humidity: String(lt.humidity !== null && lt.humidity !== undefined ? lt.humidity : '65.0'),
-              pressure: `${lt.pressure || 1012} hPa`,
-              altitude: '609.30 m',
-              deviceSn: lt.device_sn || lt.id,
-              lastSync: lt.last_sync || 'Just now',
-              coords: '29.1800° N, 75.7500° E',
-              firmware: 'ESP8266-Live',
-              imageUrl: lt.image_url,
-              battery: lt.battery || 95,
-              isLiveDemo: true,
-              detections: []
-            }));
+          const liveTrapsCards = data.traps.map((lt) => ({
+            id: lt.id,
+            fullName: lt.full_name || `Live Field Trap - ${lt.id}`,
+            district: lt.district || 'Hisar',
+            state: lt.state || 'Haryana',
+            moths: lt.moths !== undefined && lt.moths !== null ? lt.moths : 0,
+            risk: (lt.moths || 0) >= 8 ? 'High' : 'Low',
+            status: lt.status || 'Active',
+            issue: lt.issue || 'None',
+            temp: lt.temp !== null && lt.temp !== undefined ? String(lt.temp) : '—',
+            humidity: lt.humidity !== null && lt.humidity !== undefined ? String(lt.humidity) : '—',
+            pressure: lt.pressure !== null && lt.pressure !== undefined ? `${lt.pressure} hPa` : '—',
+            altitude: '609.30 m',
+            deviceSn: lt.device_sn || lt.id,
+            lastSync: lt.last_sync || 'Just now',
+            coords: '29.1800° N, 75.7500° E',
+            firmware: 'ESP8266-Live',
+            imageUrl: lt.image_url,
+            battery: lt.battery !== null && lt.battery !== undefined ? lt.battery : 0,
+            isLiveDemo: true,
+            detections: []
+          }));
 
-            // Filter out old mock copies of the live IDs so there are no duplicates
-            const liveIds = new Set(data.traps.map((t) => t.id).concat(data.traps.map((t) => t.device_sn)));
-            const remainingMock = prev.filter(
-              (t) => !t.isLiveDemo && !liveIds.has(t.id) && !liveIds.has(t.deviceSn)
-            );
-
-            // LIVE DEMO CARDS ALWAYS PINNED AT THE VERY TOP OF THE FLEET GRID!
-            return [...liveTrapsCards, ...remainingMock];
-          });
+          setTrapsList(liveTrapsCards);
+          setActiveModalTrap((curr) =>
+            curr ? liveTrapsCards.find((t) => t.id === curr.id) || curr : null
+          );
         }
       } catch (err) {
         // Silently keep current data on network error
@@ -70,7 +58,7 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
     };
 
     fetchLiveTraps();
-    const interval = setInterval(fetchLiveTraps, 8000);
+    const interval = setInterval(fetchLiveTraps, 5000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -334,7 +322,7 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
                     </div>
                     {trap.isLiveDemo ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-600 text-white shadow-xs animate-pulse">
-                        ● LIVE DEMO TRAP
+                        ● LIVE FIELD TRAP
                       </span>
                     ) : trap.imageUrl ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-300 animate-pulse">
