@@ -44,7 +44,7 @@ def get_db():
 def get_ist_now():
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
 
-PRIMARY_TRAP_ID = "IMAI036CICR0120"
+PRIMARY_TRAP_ID = "IMAI036CICRH0120"
 
 def init_db():
     with get_db() as conn:
@@ -80,7 +80,19 @@ def init_db():
                 moths INTEGER DEFAULT 0
             )
         ''')
-        # Keep only the active physical field trap card (IMAI036CICR0120)
+        # Migrate existing IMAI036CICR0120 data & latest photo into official ID IMAI036CICRH0120
+        cursor.execute("SELECT * FROM traps WHERE id = ?", (PRIMARY_TRAP_ID,))
+        has_primary = cursor.fetchone() is not None
+        if not has_primary:
+            cursor.execute(
+                "UPDATE traps SET id = ?, device_sn = ?, full_name = ? WHERE id = 'IMAI036CICR0120'",
+                (PRIMARY_TRAP_ID, PRIMARY_TRAP_ID, f"Field Trap - {PRIMARY_TRAP_ID}")
+            )
+        cursor.execute(
+            "UPDATE readings_history SET trap_id = ? WHERE trap_id = 'IMAI036CICR0120'",
+            (PRIMARY_TRAP_ID,)
+        )
+        # Keep only the official active physical field trap card (IMAI036CICRH0120)
         cursor.execute("DELETE FROM traps WHERE id != ?", (PRIMARY_TRAP_ID,))
         cursor.execute("DELETE FROM readings_history WHERE trap_id != ?", (PRIMARY_TRAP_ID,))
         conn.commit()
