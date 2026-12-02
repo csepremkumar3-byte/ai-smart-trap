@@ -36,11 +36,10 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
             temp: lt.temp !== null && lt.temp !== undefined ? String(lt.temp) : '—',
             humidity: lt.humidity !== null && lt.humidity !== undefined ? String(lt.humidity) : '—',
             pressure: lt.pressure !== null && lt.pressure !== undefined ? `${lt.pressure} hPa` : '—',
-            altitude: '609.30 m',
             deviceSn: lt.device_sn || lt.id,
             lastSync: lt.last_sync || 'Just now',
             coords: '29.1800° N, 75.7500° E',
-            firmware: 'ESP8266-Live',
+            firmware: 'ESP8266 v2.3 Pro',
             imageUrl: lt.image_url,
             battery: lt.battery !== null && lt.battery !== undefined ? lt.battery : 0,
             isLiveDemo: true,
@@ -368,21 +367,14 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
                   <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Air Pressure</span>
                     <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.pressure || '388 hPa'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Altitude</span>
-                    <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.altitude || '612.42 m'}
+                      {trap.pressure || '—'}
                     </span>
                   </div>
 
                   <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Device S/N</span>
                     <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.deviceSn || 'IMAI036CICRH0022'}
+                      {trap.deviceSn || trap.id}
                     </span>
                   </div>
 

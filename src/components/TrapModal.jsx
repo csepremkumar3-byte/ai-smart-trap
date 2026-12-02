@@ -117,20 +117,22 @@ export default function TrapModal({ trap, onClose }) {
                 Air Pressure
               </span>
               <div className="text-xl font-black text-[#111827] mt-1 tnum">
-                {trap.pressure || '388 hPa'}
+                {trap.pressure || '—'}
               </div>
               <span className="text-[10px] text-[#78887e] font-semibold">
-                Barometric Sensor
+                RS485 Barometric Sensor
               </span>
             </div>
 
             <div className="bg-[#f8faf7] p-3.5 rounded-2xl border-2 border-[#dbe3d8]">
-              <span className="text-xs font-bold text-[#55645a]">Altitude</span>
-              <div className="text-xl font-black text-[#111827] mt-1 tnum">
-                {trap.altitude || '612.42 m'}
+              <span className="text-xs font-bold text-[#55645a]">Solar Power</span>
+              <div className="text-xl font-black text-emerald-700 mt-1 tnum">
+                {trap.battery !== null && trap.battery !== undefined
+                  ? `${trap.battery} %`
+                  : '—'}
               </div>
               <span className="text-[10px] text-[#78887e] font-semibold">
-                GPS Elevation
+                Power Status
               </span>
             </div>
           </div>
