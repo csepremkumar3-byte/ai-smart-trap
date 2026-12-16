@@ -1,21 +1,25 @@
 import React, { useState, useMemo } from 'react';
-import { X, Wifi, Cpu, Hash } from 'lucide-react';
-import { getInspectionImageForTrap } from '../data/inspectionImages';
+import { X, Wifi, Cpu, Hash, Camera } from 'lucide-react';
 
 export default function TrapModal({ trap, onClose }) {
   if (!trap) return null;
 
   const [isVerified, setIsVerified] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const hasFault = Boolean(trap.issue && trap.issue !== 'None');
 
-  // Exactly ONE dedicated image for this specific card (or live camera upload)
-  const inspectionImage = useMemo(() => {
-    const liveSrc = trap.imageUrl || trap.image_url;
-    if (liveSrc) {
-      return { src: liveSrc, title: 'Live Field Camera Inspection' };
+  // Show ONLY real uploaded camera images (no static placeholder fallback)
+  const liveImageSrc = useMemo(() => {
+    const raw = (trap.imageUrl || trap.image_url || '').trim();
+    if (!raw || raw.startsWith('/trap-inspection-images/')) {
+      return '';
     }
-    return getInspectionImageForTrap(trap.id);
-  }, [trap.id, trap.imageUrl, trap.image_url]);
+    return raw;
+  }, [trap.imageUrl, trap.image_url]);
+
+  React.useEffect(() => {
+    setImgError(false);
+  }, [liveImageSrc]);
 
   const handleVerify = () => {
     setIsVerified(true);
@@ -71,17 +75,29 @@ export default function TrapModal({ trap, onClose }) {
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto space-y-6">
           {/* ============================================================== */}
-          {/* Pure Camera Image: No bounding box, No clutters, No black bg    */}
+          {/* Live Camera Image (Empty state until real upload arrives)      */}
           {/* ============================================================== */}
-          <div className="w-full flex items-center justify-center rounded-2xl overflow-hidden border-2 border-[#dbe3d8] bg-white p-2">
-            <img
-              src={inspectionImage?.src || '/trap-inspection-images/inspection-01.jpeg'}
-              alt={trap.id}
-              className="w-full max-h-[480px] object-contain rounded-xl"
-              onError={(e) => {
-                e.target.src = '/trap-inspection-images/inspection-01.jpeg';
-              }}
-            />
+          <div className="w-full flex items-center justify-center rounded-2xl overflow-hidden border-2 border-[#dbe3d8] bg-[#f8faf7] p-4 min-h-[240px]">
+            {liveImageSrc && !imgError ? (
+              <img
+                src={liveImageSrc}
+                alt={trap.id}
+                className="w-full max-h-[480px] object-contain rounded-xl bg-white"
+                onError={() => setImgError(true)}
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center text-center py-10 px-4">
+                <div className="w-14 h-14 rounded-2xl bg-[#e8f0ea] text-[#145334] flex items-center justify-center mb-3">
+                  <Camera className="w-7 h-7" />
+                </div>
+                <div className="text-sm font-extrabold text-[#111827]">
+                  No camera photo uploaded yet
+                </div>
+                <p className="text-xs font-medium text-[#55645a] mt-1 max-w-sm">
+                  Waiting for the first live photo from Raspberry Pi Zero via <code className="font-mono text-[#145334]">/Mycamera.aspx</code>.
+                </p>
+              </div>
+            )}
           </div>
 
           {/* ============================================================== */}

@@ -39,7 +39,7 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
             deviceSn: lt.device_sn || lt.id,
             lastSync: lt.last_sync || 'Just now',
             coords: '29.1800° N, 75.7500° E',
-            firmware: 'ESP8266 v2.3 Pro',
+            firmware: 'ESP8266 v2.4 Pro',
             imageUrl: lt.image_url,
             battery: lt.battery !== null && lt.battery !== undefined ? lt.battery : 0,
             isLiveDemo: true,

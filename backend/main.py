@@ -95,6 +95,8 @@ def init_db():
         # Keep only the official active physical field trap card (IMAI036CICRH0120)
         cursor.execute("DELETE FROM traps WHERE id != ?", (PRIMARY_TRAP_ID,))
         cursor.execute("DELETE FROM readings_history WHERE trap_id != ?", (PRIMARY_TRAP_ID,))
+        # Clear legacy placeholder photo URL so only real camera uploads are shown
+        cursor.execute("UPDATE traps SET image_url = '' WHERE image_url LIKE '/trap-inspection-images/%'")
         conn.commit()
 
 init_db()
@@ -273,7 +275,8 @@ async def universal_trap_upload(request: Request):
         final_pressure = pressure_val if pressure_val is not None else (existing["pressure"] if existing and existing["pressure"] is not None else 0.0)
         final_battery = battery_val if battery_val is not None else (existing["battery"] if existing and existing["battery"] is not None else 0.0)
         final_moths = moths_val if moths_val is not None else (existing["moths"] if existing and existing["moths"] is not None else 0)
-        final_image = image_rel_url if image_rel_url else (existing["image_url"] if existing and existing["image_url"] else "/trap-inspection-images/inspection-01.jpeg")
+        existing_img = existing["image_url"] if existing and existing["image_url"] and not str(existing["image_url"]).startswith("/trap-inspection-images/") else ""
+        final_image = image_rel_url if image_rel_url else existing_img
 
         cursor.execute('''
             INSERT INTO traps (id, device_sn, full_name, district, state, temp, humidity, pressure, battery, issue, last_sync, image_url, moths, status)
