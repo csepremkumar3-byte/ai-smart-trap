@@ -1,30 +1,68 @@
 import os
-import sqlite3
-import datetime
-import shutil
-import base64
 import json
-from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Form, Request, HTTPException, Response
+import base64
+import shutil
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from auth import (
+    authenticate_credentials,
+    build_role_scope_where,
+    can_access_trap,
+    create_jwt,
+    get_current_user,
+    get_optional_user,
+    require_overall_admin,
+)
+from db import (
+    ALL_DISTRICTS,
+    ALL_STATES,
+    DATA_DIR,
+    DISTRICT_TO_STATE,
+    DISTRICTS_BY_STATE,
+    execute,
+    fetch_all,
+    fetch_one,
+    get_conn,
+    hash_password,
+    init_db,
+    is_postgres,
+)
+from etl import (
+    ETL_CONSECUTIVE_DAYS,
+    ETL_DAILY_THRESHOLD,
+    IST,
+    build_hourly_series,
+    build_monthly_series,
+    build_weekly_series,
+    compute_sticky_delta,
+    evaluate_etl_binary,
+    get_consecutive_days_above_threshold,
+    get_ist_now,
+    get_trap_day,
+    get_trap_hour_index,
+)
+from yolo_detector import detector
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
-DATA_DIR = os.path.join(BASE_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "traps.db")
+UPLOADS_DIR = os.getenv("UPLOADS_DIR", os.path.join(BASE_DIR, "uploads"))
 LOG_PATH = os.path.join(DATA_DIR, "incoming_raw.log")
-
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
 
+PRIMARY_TRAP_ID = "IMAI036CICRH0120"
+
 app = FastAPI(
-    title="AI Smart Trap Ingestion API",
-    description="Receives real-time camera captures and weather telemetry from AI Smart Traps",
-    version="1.1.0"
+    title="ICAR-CICR AI Smart Trap Platform API",
+    description="PostgreSQL + YOLO11m ONNX Pink Bollworm Detection + 6AM-6AM ETL + RBAC",
+    version="2.0.0",
 )
 
-# Enable CORS for frontend requests
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -33,75 +71,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount uploads directory to serve images statically
 app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
-
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def get_ist_now():
-    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
-
-PRIMARY_TRAP_ID = "IMAI036CICRH0120"
-
-def init_db():
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS traps (
-                id TEXT PRIMARY KEY,
-                device_sn TEXT,
-                full_name TEXT,
-                district TEXT,
-                state TEXT,
-                temp REAL,
-                humidity REAL,
-                pressure REAL,
-                battery REAL,
-                issue TEXT DEFAULT 'None',
-                last_sync TEXT,
-                image_url TEXT,
-                moths INTEGER DEFAULT 0,
-                status TEXT DEFAULT 'Active'
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS readings_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                trap_id TEXT,
-                temp REAL,
-                humidity REAL,
-                pressure REAL,
-                battery REAL,
-                image_url TEXT,
-                timestamp TEXT,
-                moths INTEGER DEFAULT 0
-            )
-        ''')
-        # Migrate existing IMAI036CICR0120 data & latest photo into official ID IMAI036CICRH0120
-        cursor.execute("SELECT * FROM traps WHERE id = ?", (PRIMARY_TRAP_ID,))
-        has_primary = cursor.fetchone() is not None
-        if not has_primary:
-            cursor.execute(
-                "UPDATE traps SET id = ?, device_sn = ?, full_name = ? WHERE id = 'IMAI036CICR0120'",
-                (PRIMARY_TRAP_ID, PRIMARY_TRAP_ID, f"Field Trap - {PRIMARY_TRAP_ID}")
-            )
-        cursor.execute(
-            "UPDATE readings_history SET trap_id = ? WHERE trap_id = 'IMAI036CICR0120'",
-            (PRIMARY_TRAP_ID,)
-        )
-        # Keep only the official active physical field trap card (IMAI036CICRH0120)
-        cursor.execute("DELETE FROM traps WHERE id != ?", (PRIMARY_TRAP_ID,))
-        cursor.execute("DELETE FROM readings_history WHERE trap_id != ?", (PRIMARY_TRAP_ID,))
-        # Clear legacy placeholder photo URL so only real camera uploads are shown
-        cursor.execute("UPDATE traps SET image_url = '' WHERE image_url LIKE '/trap-inspection-images/%'")
-        conn.commit()
 
 init_db()
 
-def log_raw_request(source: str, query: str, headers: dict, body_preview: str):
+
+def log_raw_request(source: str, query: str, headers: dict, body_preview: str) -> None:
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             t = get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
@@ -109,30 +84,286 @@ def log_raw_request(source: str, query: str, headers: dict, body_preview: str):
     except Exception:
         pass
 
+
+def _parse_float_opt(val: Any) -> Optional[float]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_int_opt(val: Any) -> Optional[int]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _load_daily_counts_for_trap(conn, trap_id: str) -> Dict[date, int]:
+    rows = fetch_all(
+        conn,
+        """
+        SELECT trap_day, COALESCE(SUM(net_new_moths), 0) AS total_new
+        FROM trap_captures
+        WHERE trap_id = %s
+        GROUP BY trap_day
+        ORDER BY trap_day ASC
+        """,
+        (trap_id,),
+    )
+    out: Dict[date, int] = {}
+    for r in rows:
+        try:
+            d = date.fromisoformat(str(r["trap_day"])[:10])
+            out[d] = int(r["total_new"] or 0)
+        except Exception:
+            continue
+    return out
+
+
+def _refresh_trap_etl_summary(conn, trap_id: str, ref_day: Optional[date] = None) -> Dict[str, Any]:
+    """Recalculate trap's current 6 AM -> 6 AM daily count and binary Reached/Not Reached ETL."""
+    today_trap_day = ref_day or get_trap_day(get_ist_now())
+    daily_counts = _load_daily_counts_for_trap(conn, trap_id)
+    today_count = int(daily_counts.get(today_trap_day, 0))
+    etl_status = evaluate_etl_binary(daily_counts, today_trap_day)
+    streak = get_consecutive_days_above_threshold(daily_counts, today_trap_day)
+
+    execute(
+        conn,
+        """
+        UPDATE traps
+        SET daily_moth_count = %s,
+            moths = %s,
+            etl_status = %s
+        WHERE id = %s
+        """,
+        (today_count, today_count, etl_status, trap_id),
+    )
+    return {
+        "trap_day": today_trap_day.isoformat(),
+        "daily_moth_count": today_count,
+        "etl_status": etl_status,
+        "consecutive_days": streak,
+        "daily_counts": daily_counts,
+    }
+
+
+def _record_capture_and_run_etl(
+    conn,
+    trap_id: str,
+    captured_at_ist: datetime,
+    raw_yolo_count: int,
+    non_target_count: int = 0,
+    image_rel_url: str = "",
+    annotated_rel_url: str = "",
+    detections: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Insert capture row using anti-flicker high-water mark & refresh binary ETL."""
+    trap = fetch_one(
+        conn,
+        "SELECT current_batch_id, current_batch_max FROM traps WHERE id = %s",
+        (trap_id,),
+    )
+    batch_id = int(trap["current_batch_id"]) if trap and trap["current_batch_id"] is not None else 1
+    prev_max = int(trap["current_batch_max"]) if trap and trap["current_batch_max"] is not None else 0
+
+    # Check whether this batch already has at least 1 capture
+    prior_in_batch = fetch_one(
+        conn,
+        "SELECT id FROM trap_captures WHERE trap_id = %s AND batch_id = %s LIMIT 1",
+        (trap_id, batch_id),
+    )
+    is_new_batch = prior_in_batch is None
+    net_new, new_batch_max = compute_sticky_delta(raw_yolo_count, prev_max, is_new_batch=is_new_batch)
+
+    t_day = get_trap_day(captured_at_ist)
+    t_hour_idx = get_trap_hour_index(captured_at_ist)
+
+    execute(
+        conn,
+        """
+        INSERT INTO trap_captures (
+            trap_id, batch_id, captured_at, trap_day, ist_hour, trap_hour_index,
+            raw_yolo_count, non_target_count, batch_max_after, net_new_moths,
+            image_url, annotated_image_url, detections_json
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            trap_id,
+            batch_id,
+            captured_at_ist.isoformat(),
+            t_day.isoformat(),
+            captured_at_ist.hour,
+            t_hour_idx,
+            int(raw_yolo_count),
+            int(non_target_count),
+            int(new_batch_max),
+            int(net_new),
+            image_rel_url,
+            annotated_rel_url,
+            json.dumps(detections or []),
+        ),
+    )
+
+    execute(
+        conn,
+        """
+        UPDATE traps
+        SET current_batch_max = %s,
+            raw_moth_count = %s,
+            non_target_count = %s,
+            image_url = CASE WHEN %s <> '' THEN %s ELSE image_url END,
+            annotated_image_url = CASE WHEN %s <> '' THEN %s ELSE annotated_image_url END
+        WHERE id = %s
+        """,
+        (
+            int(new_batch_max),
+            int(raw_yolo_count),
+            int(non_target_count),
+            image_rel_url,
+            image_rel_url,
+            annotated_rel_url,
+            annotated_rel_url,
+            trap_id,
+        ),
+    )
+
+    summary = _refresh_trap_etl_summary(conn, trap_id, ref_day=t_day)
+    summary.update({
+        "batch_id": batch_id,
+        "raw_yolo_count": int(raw_yolo_count),
+        "non_target_count": int(non_target_count),
+        "net_new_moths": int(net_new),
+        "batch_max_after": int(new_batch_max),
+    })
+    return summary
+
+
+# ===================== PYDANTIC SCHEMAS =====================
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class StickyLinerRequest(BaseModel):
+    notes: Optional[str] = ""
+
+
+class TrapUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    village: Optional[str] = None
+    state: Optional[str] = None
+    district: Optional[str] = None
+    issue: Optional[str] = None
+    status: Optional[str] = None
+
+
+class TrapRegisterRequest(BaseModel):
+    id: str
+    full_name: Optional[str] = None
+    village: Optional[str] = "Field Station"
+    state: str
+    district: str
+
+
+# ===================== HEALTH & METADATA =====================
 @app.get("/api/health")
 def health_check():
     return {
         "status": "online",
-        "service": "AI Smart Trap Ingestion API",
-        "endpoints": ["/api/upload", "/CICRAIIO.aspx", "/api/traps"],
-        "time": datetime.datetime.now().isoformat()
+        "service": "ICAR-CICR AI Smart Trap Platform API",
+        "version": "2.0.0",
+        "database": "PostgreSQL 16" if is_postgres() else "SQLite",
+        "yolo": detector.status(),
+        "etl_rule": f">={ETL_DAILY_THRESHOLD} moths/trap/day (6 AM -> Next 6 AM) for {ETL_CONSECUTIVE_DAYS} continuous days",
+        "states_districts": DISTRICTS_BY_STATE,
+        "time_ist": get_ist_now().isoformat(),
     }
 
+
+@app.get("/api/geography")
+def get_geography():
+    return {
+        "states": ALL_STATES,
+        "districts": ALL_DISTRICTS,
+        "districts_by_state": DISTRICTS_BY_STATE,
+    }
+
+
+# ===================== AUTHENTICATION & RBAC =====================
+@app.post("/api/auth/login")
+def login(payload: LoginRequest):
+    user = authenticate_credentials(payload.username, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    token = create_jwt(user)
+    return {
+        "status": "OK",
+        "token": token,
+        "user": user,
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"user": user}
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    if len(payload.new_password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+    verified = authenticate_credentials(user["username"], payload.current_password)
+    if not verified:
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    with get_conn() as conn:
+        execute(
+            conn,
+            "UPDATE users SET password_hash = %s WHERE username = %s",
+            (hash_password(payload.new_password.strip()), user["username"]),
+        )
+    return {"status": "OK", "message": "Password updated successfully."}
+
+
+@app.get("/api/users")
+def list_users(admin: Dict[str, Any] = Depends(require_overall_admin)):
+    with get_conn() as conn:
+        rows = fetch_all(
+            conn,
+            "SELECT id, username, name, designation, department, role_level, state, district, jurisdiction FROM users ORDER BY role_level, state, district",
+        )
+    return {"count": len(rows), "users": rows}
+
+
+# ===================== NATIVE IOT INGESTION (ESP8266 + PI ZERO) =====================
 @app.api_route("/Mycamera.aspx", methods=["GET", "POST"])
 @app.api_route("/CICRAIIO.aspx", methods=["GET", "POST"])
 @app.api_route("/api/upload", methods=["GET", "POST"])
 async def universal_trap_upload(request: Request):
     """
     Universal ingestion endpoint supporting:
-    1. /CICRAIIO.aspx (Native ESP8266 weather telemetry: ?C&=ID&C1=TEMP&C2=HUM&C3=PRESS&C4=NOISE)
-    2. /Mycamera.aspx (Native Raspberry Pi camera upload from imiot.py: multipart 'image')
-    3. /api/upload (Modern REST API)
+    1. GET  /CICRAIIO.aspx  (ESP8266 v2.4 Pro weather telemetry)
+    2. POST /Mycamera.aspx  (Raspberry Pi Zero photo -> auto YOLO11m ONNX -> 6AM-6AM ETL)
+    3. POST /api/upload     (REST JSON / multipart upload)
     """
     now = get_ist_now()
     timestamp_str = now.strftime("%d-%m-%Y %H:%M:%S")
     file_timestamp = now.strftime("%Y%m%d_%H%M%S")
 
-    # Extract all possible query parameters (case-insensitive + Indianmark native C, C1, C2, C3, C4)
     qp = dict(request.query_params)
     qp_lower = {k.lower(): v for k, v in qp.items()}
     raw_query = str(request.url.query)
@@ -149,7 +380,6 @@ async def universal_trap_upload(request: Request):
         or qp_lower.get("deviceid")
     )
 
-    # Parse Indianmark ?C&=DEVICEID syntax directly from raw query
     if "C&=" in raw_query:
         try:
             val_after_c = raw_query.split("C&=", 1)[1].split("&", 1)[0]
@@ -165,10 +395,18 @@ async def universal_trap_upload(request: Request):
     battery = qp.get("C4") or qp_lower.get("c4") or qp_lower.get("battery") or qp_lower.get("bat") or qp_lower.get("b")
     moths = qp_lower.get("moths") or qp_lower.get("count")
 
-    image_rel_url = None
+    saved_image_disk_path: Optional[str] = None
+    image_rel_url: Optional[str] = None
     content_type = request.headers.get("content-type", "")
 
-    # Parse Body
+    # Helper to determine normalized trap ID early for clean filenames
+    def normalize_id(raw_id: Any) -> str:
+        s = str(raw_id or "").strip()
+        aliases = {"", "None", "DEMO-TRAP-01", "IMAI036CICRH0120", "IMAI036CICR0120", "IMAI036CICRH0002"}
+        if s in aliases:
+            return PRIMARY_TRAP_ID
+        return s
+
     if "application/json" in content_type:
         try:
             body = await request.json()
@@ -184,9 +422,10 @@ async def universal_trap_upload(request: Request):
             if base64_img and isinstance(base64_img, str):
                 if "," in base64_img:
                     base64_img = base64_img.split(",", 1)[1]
-                filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
-                filepath = os.path.join(UPLOADS_DIR, filename)
-                with open(filepath, "wb") as f:
+                norm_id = normalize_id(trap_id)
+                filename = f"trap_{norm_id}_{file_timestamp}.jpg"
+                saved_image_disk_path = os.path.join(UPLOADS_DIR, filename)
+                with open(saved_image_disk_path, "wb") as f:
                     f.write(base64.b64decode(base64_img))
                 image_rel_url = f"/uploads/{filename}"
             log_raw_request("JSON", raw_query or str(qp), dict(request.headers), str(body)[:200])
@@ -203,7 +442,6 @@ async def universal_trap_upload(request: Request):
             battery = form.get("battery") or form.get("bat") or form.get("b") or battery
             moths = form.get("moths") or form.get("count") or moths
 
-            # Check for uploaded file
             for field_name in ["file", "image", "photo", "pic", "img", "upload"]:
                 val = form.get(field_name)
                 if val and hasattr(val, "filename") and val.filename:
@@ -211,9 +449,10 @@ async def universal_trap_upload(request: Request):
                     if orig_base and ("CICR" in orig_base or "IM" in orig_base or "TRAP" in orig_base):
                         trap_id = orig_base
                         device_sn = orig_base
-                    clean_filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
-                    filepath = os.path.join(UPLOADS_DIR, clean_filename)
-                    with open(filepath, "wb") as buffer:
+                    norm_id = normalize_id(trap_id)
+                    clean_filename = f"trap_{norm_id}_{file_timestamp}.jpg"
+                    saved_image_disk_path = os.path.join(UPLOADS_DIR, clean_filename)
+                    with open(saved_image_disk_path, "wb") as buffer:
                         shutil.copyfileobj(val.file, buffer)
                     image_rel_url = f"/uploads/{clean_filename}"
                     break
@@ -221,150 +460,683 @@ async def universal_trap_upload(request: Request):
         except Exception:
             pass
     else:
-        # Plain GET / raw POST from ESP8266 or camera
         raw_bytes = await request.body()
         if raw_bytes and len(raw_bytes) > 100:
-            if raw_bytes[:3] == b'\xff\xd8\xff' or raw_bytes[:4] == b'\x89PNG':
-                clean_filename = f"trap_{PRIMARY_TRAP_ID}_{file_timestamp}.jpg"
-                filepath = os.path.join(UPLOADS_DIR, clean_filename)
-                with open(filepath, "wb") as f:
+            if raw_bytes[:3] == b"\xff\xd8\xff" or raw_bytes[:4] == b"\x89PNG":
+                norm_id = normalize_id(trap_id)
+                clean_filename = f"trap_{norm_id}_{file_timestamp}.jpg"
+                saved_image_disk_path = os.path.join(UPLOADS_DIR, clean_filename)
+                with open(saved_image_disk_path, "wb") as f:
                     f.write(raw_bytes)
                 image_rel_url = f"/uploads/{clean_filename}"
             log_raw_request("RAW_BYTES", raw_query or str(qp), dict(request.headers), f"Length: {len(raw_bytes)}")
         else:
             log_raw_request(request.method, f"{request.url.path}?{raw_query}", dict(request.headers), "")
 
-    # Normalize all telemetry & camera uploads for this hardware unit onto PRIMARY_TRAP_ID
-    known_aliases = {"", "None", "DEMO-TRAP-01", "IMAI036CICRH0120", "IMAI036CICR0120", "IMAI036CICRH0002"}
-    if not trap_id or str(trap_id).strip() in known_aliases:
-        trap_id = PRIMARY_TRAP_ID
-    else:
-        trap_id = str(trap_id).strip()
-    device_sn = PRIMARY_TRAP_ID if trap_id == PRIMARY_TRAP_ID else str(device_sn or trap_id)
+    trap_id = normalize_id(trap_id)
+    device_sn = trap_id if trap_id == PRIMARY_TRAP_ID else str(device_sn or trap_id)
 
-    def parse_float_opt(val):
-        if val is None or str(val).strip() == "":
-            return None
-        try:
-            return float(val)
-        except (ValueError, TypeError):
-            return None
+    temp_val = _parse_float_opt(temp)
+    humidity_val = _parse_float_opt(humidity)
+    pressure_val = _parse_float_opt(pressure)
+    battery_val = _parse_float_opt(battery)
+    explicit_moths_val = _parse_int_opt(moths)
 
-    def parse_int_opt(val):
-        if val is None or str(val).strip() == "":
-            return None
-        try:
-            return int(val)
-        except (ValueError, TypeError):
-            return None
+    # Run YOLO11m ONNX automatically whenever a real photo was uploaded!
+    yolo_result: Optional[Dict[str, Any]] = None
+    annotated_rel_url = ""
+    if saved_image_disk_path and os.path.exists(saved_image_disk_path):
+        ann_filename = f"annotated_{os.path.basename(saved_image_disk_path)}"
+        ann_disk_path = os.path.join(UPLOADS_DIR, ann_filename)
+        yolo_result = detector.detect(saved_image_disk_path, annotated_output_path=ann_disk_path)
+        if yolo_result.get("ok") and yolo_result.get("annotated_path"):
+            annotated_rel_url = f"/uploads/{ann_filename}"
 
-    temp_val = parse_float_opt(temp)
-    humidity_val = parse_float_opt(humidity)
-    pressure_val = parse_float_opt(pressure)
-    battery_val = parse_float_opt(battery)
-    moths_val = parse_int_opt(moths)
+    etl_summary: Optional[Dict[str, Any]] = None
+    with get_conn() as conn:
+        existing = fetch_one(
+            conn,
+            "SELECT * FROM traps WHERE id = %s",
+            (trap_id,),
+        )
 
-    # Save to SQLite Database without overwriting real weather on photo-only uploads (or vice versa)
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT temp, humidity, pressure, battery, image_url, moths FROM traps WHERE id = ?", (trap_id,))
-        existing = cursor.fetchone()
+        final_temp = temp_val if temp_val is not None else (float(existing["temp"]) if existing and existing["temp"] is not None else 0.0)
+        final_humidity = humidity_val if humidity_val is not None else (float(existing["humidity"]) if existing and existing["humidity"] is not None else 0.0)
+        final_pressure = pressure_val if pressure_val is not None else (float(existing["pressure"]) if existing and existing["pressure"] is not None else 0.0)
+        final_battery = battery_val if battery_val is not None else (float(existing["battery"]) if existing and existing["battery"] is not None else 0.0)
 
-        final_temp = temp_val if temp_val is not None else (existing["temp"] if existing and existing["temp"] is not None else 0.0)
-        final_humidity = humidity_val if humidity_val is not None else (existing["humidity"] if existing and existing["humidity"] is not None else 0.0)
-        final_pressure = pressure_val if pressure_val is not None else (existing["pressure"] if existing and existing["pressure"] is not None else 0.0)
-        final_battery = battery_val if battery_val is not None else (existing["battery"] if existing and existing["battery"] is not None else 0.0)
-        final_moths = moths_val if moths_val is not None else (existing["moths"] if existing and existing["moths"] is not None else 0)
-        existing_img = existing["image_url"] if existing and existing["image_url"] and not str(existing["image_url"]).startswith("/trap-inspection-images/") else ""
+        existing_img = (
+            existing["image_url"]
+            if existing and existing.get("image_url") and not str(existing["image_url"]).startswith("/trap-inspection-images/")
+            else ""
+        )
         final_image = image_rel_url if image_rel_url else existing_img
+        final_annotated = annotated_rel_url if annotated_rel_url else (existing["annotated_image_url"] if existing else "")
 
-        cursor.execute('''
-            INSERT INTO traps (id, device_sn, full_name, district, state, temp, humidity, pressure, battery, issue, last_sync, image_url, moths, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                temp=excluded.temp,
-                humidity=excluded.humidity,
-                pressure=excluded.pressure,
-                battery=excluded.battery,
-                issue='None',
-                last_sync=excluded.last_sync,
-                image_url=excluded.image_url,
-                moths=excluded.moths,
-                status='Active'
-        ''', (
-            trap_id,
-            device_sn,
-            f"Field Trap - {trap_id}",
-            "Hisar",
-            "Haryana",
-            final_temp,
-            final_humidity,
-            final_pressure,
-            final_battery,
-            "None",
-            timestamp_str,
-            final_image,
-            final_moths,
-            "Active"
-        ))
+        if not existing:
+            execute(
+                conn,
+                """
+                INSERT INTO traps (
+                    id, device_sn, full_name, village, district, state,
+                    temp, humidity, pressure, battery, issue, last_sync,
+                    image_url, annotated_image_url, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    trap_id,
+                    device_sn,
+                    f"Field Trap - {trap_id}",
+                    "Field Station",
+                    "Hisar",
+                    "Haryana",
+                    final_temp,
+                    final_humidity,
+                    final_pressure,
+                    final_battery,
+                    "None",
+                    timestamp_str,
+                    final_image,
+                    final_annotated,
+                    "Active",
+                ),
+            )
+        else:
+            execute(
+                conn,
+                """
+                UPDATE traps
+                SET temp = %s,
+                    humidity = %s,
+                    pressure = %s,
+                    battery = %s,
+                    issue = 'None',
+                    last_sync = %s,
+                    image_url = %s,
+                    annotated_image_url = %s,
+                    status = 'Active'
+                WHERE id = %s
+                """,
+                (
+                    final_temp,
+                    final_humidity,
+                    final_pressure,
+                    final_battery,
+                    timestamp_str,
+                    final_image,
+                    final_annotated,
+                    trap_id,
+                ),
+            )
 
-        cursor.execute('''
-            INSERT INTO readings_history (trap_id, temp, humidity, pressure, battery, image_url, timestamp, moths)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (trap_id, final_temp, final_humidity, final_pressure, final_battery, final_image, timestamp_str, final_moths))
-        conn.commit()
+        # Log weather telemetry when weather fields are present
+        if any(v is not None for v in (temp_val, humidity_val, pressure_val, battery_val)):
+            execute(
+                conn,
+                """
+                INSERT INTO telemetry_logs (trap_id, temp, humidity, pressure, battery, recorded_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (trap_id, final_temp, final_humidity, final_pressure, final_battery, now.isoformat()),
+            )
 
-    # Returns response containing OK, SUCCESS, and 1 to satisfy any firmware check
-    return Response(
-        content='{"status":"OK","code":1,"response":"SUCCESS","trap_id":"' + trap_id + '"}',
-        media_type="application/json",
-        status_code=200
-    )
+        # Record photo capture & update 6 AM -> 6 AM ETL when an image (or explicit moth count) arrived
+        if image_rel_url or explicit_moths_val is not None:
+            raw_pbw = (
+                int(yolo_result["pbw_count"])
+                if yolo_result and yolo_result.get("ok")
+                else int(explicit_moths_val or 0)
+            )
+            non_target = int(yolo_result.get("non_target_count", 0)) if yolo_result and yolo_result.get("ok") else 0
+            detections = yolo_result.get("detections", []) if yolo_result and yolo_result.get("ok") else []
+            etl_summary = _record_capture_and_run_etl(
+                conn,
+                trap_id=trap_id,
+                captured_at_ist=now,
+                raw_yolo_count=raw_pbw,
+                non_target_count=non_target,
+                image_rel_url=image_rel_url or "",
+                annotated_rel_url=annotated_rel_url,
+                detections=detections,
+            )
 
+    if "CICRAIIO.aspx" in request.url.path:
+        return Response(content="OK", media_type="text/plain")
+
+    resp: Dict[str, Any] = {
+        "status": "OK",
+        "code": 1,
+        "response": "SUCCESS",
+        "trap_id": trap_id,
+    }
+    if etl_summary:
+        resp["yolo_pbw_count"] = etl_summary["raw_yolo_count"]
+        resp["non_target_count"] = etl_summary["non_target_count"]
+        resp["net_new_moths"] = etl_summary["net_new_moths"]
+        resp["daily_moth_count"] = etl_summary["daily_moth_count"]
+        resp["etl_status"] = etl_summary["etl_status"]
+        resp["annotated_image_url"] = annotated_rel_url
+    return resp
+
+
+# ===================== TRAPS CRUD & ACTIONS =====================
 @app.get("/api/traps")
-def list_traps():
-    """
-    Returns all live traps recorded in the database.
-    """
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM traps ORDER BY last_sync DESC")
-        rows = cursor.fetchall()
-        traps = [dict(row) for row in rows]
-        return {"count": len(traps), "traps": traps}
+def get_all_traps(user: Optional[Dict[str, Any]] = Depends(get_optional_user)):
+    where_sql, params = build_role_scope_where(user)
+    today_trap_day = get_trap_day(get_ist_now())
+    with get_conn() as conn:
+        rows = fetch_all(
+            conn,
+            f"SELECT * FROM traps WHERE {where_sql} ORDER BY last_sync DESC, id ASC",
+            params,
+        )
+        enriched = []
+        for r in rows:
+            daily_counts = _load_daily_counts_for_trap(conn, r["id"])
+            daily_cnt = int(daily_counts.get(today_trap_day, 0))
+            etl_st = evaluate_etl_binary(daily_counts, today_trap_day)
+            streak = get_consecutive_days_above_threshold(daily_counts, today_trap_day)
+            latest_cap = fetch_one(
+                conn,
+                "SELECT detections_json, captured_at FROM trap_captures WHERE trap_id = %s ORDER BY id DESC LIMIT 1",
+                (r["id"],),
+            )
+            detections = []
+            if latest_cap and latest_cap.get("detections_json"):
+                try:
+                    detections = json.loads(latest_cap["detections_json"])
+                except Exception:
+                    detections = []
+
+            r["daily_moth_count"] = daily_cnt
+            r["moths"] = daily_cnt
+            r["etl_status"] = etl_st
+            r["consecutive_days"] = streak
+            r["trap_day"] = today_trap_day.isoformat()
+            r["detections"] = detections
+            enriched.append(r)
+
+    return {"count": len(enriched), "traps": enriched}
+
 
 @app.get("/api/traps/{trap_id}")
-def get_trap_detail(trap_id: str):
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM traps WHERE id = ?", (trap_id,))
-        row = cursor.fetchone()
-        if not row:
+def get_single_trap(trap_id: str, user: Optional[Dict[str, Any]] = Depends(get_optional_user)):
+    with get_conn() as conn:
+        trap = fetch_one(conn, "SELECT * FROM traps WHERE id = %s", (trap_id,))
+        if not trap:
             raise HTTPException(status_code=404, detail="Trap not found")
-        
-        cursor.execute("SELECT * FROM readings_history WHERE trap_id = ? ORDER BY id DESC LIMIT 24", (trap_id,))
-        history = [dict(h) for h in cursor.fetchall()]
-        
-        data = dict(row)
-        data["history"] = history
-        return data
+        if user and not can_access_trap(user, trap["state"], trap["district"]):
+            raise HTTPException(status_code=403, detail="Access denied for this district/state.")
+        today_trap_day = get_trap_day(get_ist_now())
+        daily_counts = _load_daily_counts_for_trap(conn, trap_id)
+        trap["daily_moth_count"] = int(daily_counts.get(today_trap_day, 0))
+        trap["etl_status"] = evaluate_etl_binary(daily_counts, today_trap_day)
+        trap["consecutive_days"] = get_consecutive_days_above_threshold(daily_counts, today_trap_day)
+        captures = fetch_all(
+            conn,
+            "SELECT * FROM trap_captures WHERE trap_id = %s ORDER BY id DESC LIMIT 30",
+            (trap_id,),
+        )
+        liner_history = fetch_all(
+            conn,
+            "SELECT * FROM sticky_liner_changes WHERE trap_id = %s ORDER BY id DESC LIMIT 10",
+            (trap_id,),
+        )
+    return {"trap": trap, "captures": captures, "sticky_liner_changes": liner_history}
+
+
+@app.post("/api/traps/register")
+def register_trap(
+    payload: TrapRegisterRequest,
+    admin: Dict[str, Any] = Depends(require_overall_admin),
+):
+    clean_id = payload.id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Trap ID is required.")
+    if payload.district not in DISTRICT_TO_STATE:
+        raise HTTPException(status_code=400, detail=f"District must be one of: {', '.join(ALL_DISTRICTS)}")
+    expected_state = DISTRICT_TO_STATE[payload.district]
+    if payload.state != expected_state:
+        raise HTTPException(status_code=400, detail=f"{payload.district} belongs to {expected_state}.")
+
+    with get_conn() as conn:
+        existing = fetch_one(conn, "SELECT id FROM traps WHERE id = %s", (clean_id,))
+        if existing:
+            execute(
+                conn,
+                "UPDATE traps SET full_name = %s, village = %s, state = %s, district = %s WHERE id = %s",
+                (payload.full_name or f"Field Trap - {clean_id}", payload.village or "Field Station", expected_state, payload.district, clean_id),
+            )
+        else:
+            execute(
+                conn,
+                """
+                INSERT INTO traps (id, device_sn, full_name, village, district, state, last_sync, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'Active')
+                """,
+                (
+                    clean_id,
+                    clean_id,
+                    payload.full_name or f"Field Trap - {clean_id}",
+                    payload.village or "Field Station",
+                    payload.district,
+                    expected_state,
+                    "",
+                ),
+            )
+    return {"status": "OK", "trap_id": clean_id, "state": expected_state, "district": payload.district}
+
+
+@app.put("/api/traps/{trap_id}")
+def update_trap(
+    trap_id: str,
+    payload: TrapUpdateRequest,
+    admin: Dict[str, Any] = Depends(require_overall_admin),
+):
+    with get_conn() as conn:
+        trap = fetch_one(conn, "SELECT * FROM traps WHERE id = %s", (trap_id,))
+        if not trap:
+            raise HTTPException(status_code=404, detail="Trap not found")
+
+        new_district = payload.district if payload.district is not None else trap["district"]
+        new_state = payload.state if payload.state is not None else trap["state"]
+        if new_district in DISTRICT_TO_STATE:
+            new_state = DISTRICT_TO_STATE[new_district]
+        elif payload.district is not None:
+            raise HTTPException(status_code=400, detail=f"Invalid district. Valid: {', '.join(ALL_DISTRICTS)}")
+
+        execute(
+            conn,
+            """
+            UPDATE traps
+            SET full_name = %s,
+                village = %s,
+                state = %s,
+                district = %s,
+                issue = %s,
+                status = %s
+            WHERE id = %s
+            """,
+            (
+                payload.full_name if payload.full_name is not None else trap["full_name"],
+                payload.village if payload.village is not None else trap["village"],
+                new_state,
+                new_district,
+                payload.issue if payload.issue is not None else trap["issue"],
+                payload.status if payload.status is not None else trap["status"],
+                trap_id,
+            ),
+        )
+    return {"status": "OK", "trap_id": trap_id, "state": new_state, "district": new_district}
+
+
+@app.post("/api/traps/{trap_id}/sticky-liner-change")
+def sticky_liner_change(
+    trap_id: str,
+    payload: StickyLinerRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Reset sticky-liner batch baseline to 0 so fresh moths start counting cleanly."""
+    now = get_ist_now()
+    with get_conn() as conn:
+        trap = fetch_one(conn, "SELECT * FROM traps WHERE id = %s", (trap_id,))
+        if not trap:
+            raise HTTPException(status_code=404, detail="Trap not found")
+        if not can_access_trap(user, trap["state"], trap["district"]):
+            raise HTTPException(status_code=403, detail="Access denied for this trap.")
+
+        old_batch = int(trap.get("current_batch_id") or 1)
+        new_batch = old_batch + 1
+        prev_sheet = int(trap.get("raw_moth_count") or 0)
+
+        execute(
+            conn,
+            """
+            UPDATE traps
+            SET current_batch_id = %s,
+                current_batch_max = 0,
+                raw_moth_count = 0
+            WHERE id = %s
+            """,
+            (new_batch, trap_id),
+        )
+        execute(
+            conn,
+            """
+            INSERT INTO sticky_liner_changes (trap_id, old_batch_id, new_batch_id, previous_sheet_count, changed_by, notes, changed_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (trap_id, old_batch, new_batch, prev_sheet, user["username"], payload.notes or "", now.isoformat()),
+        )
+
+    return {
+        "status": "OK",
+        "trap_id": trap_id,
+        "old_batch_id": old_batch,
+        "new_batch_id": new_batch,
+        "changed_by": user["username"],
+        "changed_at": now.strftime("%d-%m-%Y %H:%M:%S"),
+    }
+
+
+@app.post("/api/traps/{trap_id}/reanalyze")
+def reanalyze_trap_photo(
+    trap_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Re-run YOLO11m ONNX on the trap's current uploaded photo on demand."""
+    with get_conn() as conn:
+        trap = fetch_one(conn, "SELECT * FROM traps WHERE id = %s", (trap_id,))
+        if not trap:
+            raise HTTPException(status_code=404, detail="Trap not found")
+        if not can_access_trap(user, trap["state"], trap["district"]):
+            raise HTTPException(status_code=403, detail="Access denied for this trap.")
+
+        img_url = (trap.get("image_url") or "").strip()
+        if not img_url.startswith("/uploads/"):
+            raise HTTPException(status_code=400, detail="No live uploaded photo available to analyze.")
+        filename = os.path.basename(img_url)
+        disk_path = os.path.join(UPLOADS_DIR, filename)
+        if not os.path.exists(disk_path):
+            raise HTTPException(status_code=404, detail="Uploaded image file not found on disk.")
+
+        ann_filename = f"annotated_{filename}"
+        ann_path = os.path.join(UPLOADS_DIR, ann_filename)
+        result = detector.detect(disk_path, annotated_output_path=ann_path)
+        if not result.get("ok"):
+            raise HTTPException(status_code=500, detail=f"YOLO inference failed: {result.get('error')}")
+
+        ann_rel = f"/uploads/{ann_filename}"
+        summary = _record_capture_and_run_etl(
+            conn,
+            trap_id=trap_id,
+            captured_at_ist=get_ist_now(),
+            raw_yolo_count=result["pbw_count"],
+            non_target_count=result["non_target_count"],
+            image_rel_url=img_url,
+            annotated_rel_url=ann_rel,
+            detections=result["detections"],
+        )
+
+    return {
+        "status": "OK",
+        "trap_id": trap_id,
+        "pbw_count": result["pbw_count"],
+        "non_target_count": result["non_target_count"],
+        "annotated_image_url": ann_rel,
+        "detections": result["detections"],
+        "etl": summary,
+    }
+
 
 @app.delete("/api/traps/{trap_id}")
-def delete_trap(trap_id: str):
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM traps WHERE id = ?", (trap_id,))
-        cursor.execute("DELETE FROM readings_history WHERE trap_id = ?", (trap_id,))
-        conn.commit()
+def delete_trap(trap_id: str, admin: Dict[str, Any] = Depends(require_overall_admin)):
+    with get_conn() as conn:
+        execute(conn, "DELETE FROM traps WHERE id = %s", (trap_id,))
+        execute(conn, "DELETE FROM trap_captures WHERE trap_id = %s", (trap_id,))
+        execute(conn, "DELETE FROM telemetry_logs WHERE trap_id = %s", (trap_id,))
     return {"status": "deleted", "trap_id": trap_id}
 
+
+# ===================== LIVE ANALYTICS & ETL ENDPOINTS =====================
+@app.get("/api/analytics/overview")
+def analytics_overview(
+    state: Optional[str] = Query(default=None),
+    district: Optional[str] = Query(default=None),
+    trap_id: Optional[str] = Query(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """
+    Role-scoped Live Analytics for Overview dashboard:
+    - PBW Daily Count (6 AM -> Next Day 6 AM) per trap
+    - PBW Hourly Count (6 AM -> 5 AM next morning, 24 bars)
+    - PBW Weekly Count (last 7 Trap Days) & Monthly Count (last 6 months)
+    - Binary ETL Report ('Reached' / 'Not Reached' strictly from 3 continuous days >= 8)
+    """
+    # Enforce role locks on filters
+    eff_state = user["state"] if user.get("state") else (state if state and state != "All" else None)
+    eff_district = user["district"] if user.get("district") else (district if district and district != "All" else None)
+
+    clauses = ["1=1"]
+    params: List[Any] = []
+    if eff_state:
+        clauses.append("LOWER(state) = LOWER(%s)")
+        params.append(eff_state)
+    if eff_district:
+        clauses.append("LOWER(district) = LOWER(%s)")
+        params.append(eff_district)
+
+    today_trap_day = get_trap_day(get_ist_now())
+    today_iso = today_trap_day.isoformat()
+
+    with get_conn() as conn:
+        traps = fetch_all(
+            conn,
+            f"SELECT * FROM traps WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            tuple(params),
+        )
+
+        daily_by_trap = []
+        etl_report = []
+        combined_daily: Dict[date, int] = {}
+        trap_daily_map: Dict[str, Dict[date, int]] = {}
+
+        for t in traps:
+            tid = t["id"]
+            dmap = _load_daily_counts_for_trap(conn, tid)
+            trap_daily_map[tid] = dmap
+            for d, c in dmap.items():
+                combined_daily[d] = combined_daily.get(d, 0) + c
+
+            today_cnt = int(dmap.get(today_trap_day, 0))
+            etl_status = evaluate_etl_binary(dmap, today_trap_day)
+            streak = get_consecutive_days_above_threshold(dmap, today_trap_day)
+
+            daily_by_trap.append({
+                "trap_id": tid,
+                "label": tid,
+                "village": t.get("village") or "Field Station",
+                "district": t["district"],
+                "state": t["state"],
+                "count": today_cnt,
+                "raw_sheet_count": int(t.get("raw_moth_count") or 0),
+                "etl_status": etl_status,
+            })
+
+            etl_report.append({
+                "trap_id": tid,
+                "village": t.get("village") or "Field Station",
+                "district": t["district"],
+                "state": t["state"],
+                "daily_count": today_cnt,
+                "day_minus_1": int(dmap.get(today_trap_day - timedelta(days=1), 0)),
+                "day_minus_2": int(dmap.get(today_trap_day - timedelta(days=2), 0)),
+                "consecutive_days": streak,
+                "etl_status": etl_status,  # Strictly 'Reached' or 'Not Reached'
+                "last_sync": t.get("last_sync") or "—",
+            })
+
+        # Sort ETL report: Reached first, then highest daily_count descending
+        etl_report.sort(key=lambda r: (r["etl_status"] != "Reached", -r["daily_count"], r["trap_id"]))
+
+        # Pick active trap for Weekly/Monthly/Hourly charts
+        selected_tid = trap_id if (trap_id and any(t["id"] == trap_id for t in traps)) else (traps[0]["id"] if traps else None)
+
+        if selected_tid:
+            captures_today = fetch_all(
+                conn,
+                "SELECT trap_hour_index, net_new_moths FROM trap_captures WHERE trap_id = %s AND trap_day = %s",
+                (selected_tid, today_iso),
+            )
+            sel_daily = trap_daily_map.get(selected_tid, {})
+        else:
+            captures_today = []
+            sel_daily = {}
+
+        hourly_series = build_hourly_series(captures_today)
+        weekly_data = build_weekly_series(sel_daily, today_trap_day, num_days=7)
+        monthly_data = build_monthly_series(sel_daily, today_trap_day, num_months=6)
+
+    return {
+        "trap_day": today_iso,
+        "trap_day_window": f"{today_trap_day.strftime('%d %b')} 6:00 AM -> {(today_trap_day + timedelta(days=1)).strftime('%d %b')} 6:00 AM IST",
+        "etl_rule": f">={ETL_DAILY_THRESHOLD} moths/trap/day for {ETL_CONSECUTIVE_DAYS} continuous days",
+        "scope": {
+            "role_level": user["role_level"],
+            "state": eff_state or "All",
+            "district": eff_district or "All",
+            "selected_trap_id": selected_tid,
+        },
+        "traps": [
+            {
+                "id": t["id"],
+                "full_name": t["full_name"],
+                "village": t.get("village") or "Field Station",
+                "district": t["district"],
+                "state": t["state"],
+                "temp": t["temp"],
+                "humidity": t["humidity"],
+                "pressure": t["pressure"],
+                "battery": t["battery"],
+                "last_sync": t["last_sync"],
+                "daily_moth_count": int(trap_daily_map.get(t["id"], {}).get(today_trap_day, 0)),
+                "raw_moth_count": int(t.get("raw_moth_count") or 0),
+                "etl_status": evaluate_etl_binary(trap_daily_map.get(t["id"], {}), today_trap_day),
+            }
+            for t in traps
+        ],
+        "daily_by_trap": daily_by_trap,
+        "hourly": hourly_series,
+        "weekly": weekly_data,
+        "monthly": monthly_data,
+        "etl_report": etl_report,
+    }
+
+
+@app.get("/api/analytics/reports")
+def analytics_reports(
+    state: Optional[str] = Query(default=None),
+    district: Optional[str] = Query(default=None),
+    trap_id: Optional[str] = Query(default=None),
+    from_date: Optional[str] = Query(default=None),
+    to_date: Optional[str] = Query(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Role-scoped Reports API returning live PostgreSQL metrics, daily trend, and trap-wise table."""
+    eff_state = user["state"] if user.get("state") else (state if state and state not in ("All", "All States") else None)
+    eff_district = user["district"] if user.get("district") else (district if district and district not in ("All", "All Districts") else None)
+
+    today_trap_day = get_trap_day(get_ist_now())
+    try:
+        end_d = date.fromisoformat(to_date) if to_date else today_trap_day
+    except ValueError:
+        end_d = today_trap_day
+    try:
+        start_d = date.fromisoformat(from_date) if from_date else (end_d - timedelta(days=6))
+    except ValueError:
+        start_d = end_d - timedelta(days=6)
+    if start_d > end_d:
+        start_d, end_d = end_d, start_d
+
+    clauses = ["1=1"]
+    params: List[Any] = []
+    if eff_state:
+        clauses.append("LOWER(state) = LOWER(%s)")
+        params.append(eff_state)
+    if eff_district:
+        clauses.append("LOWER(district) = LOWER(%s)")
+        params.append(eff_district)
+    if trap_id and trap_id != "All Traps":
+        clauses.append("id = %s")
+        params.append(trap_id)
+
+    with get_conn() as conn:
+        traps = fetch_all(
+            conn,
+            f"SELECT * FROM traps WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            tuple(params),
+        )
+
+        rows_out = []
+        trend_map: Dict[date, int] = {}
+        total_moths_range = 0
+        etl_reached_traps = 0
+
+        for t in traps:
+            dmap = _load_daily_counts_for_trap(conn, t["id"])
+            range_sum = 0
+            cur_d = start_d
+            while cur_d <= end_d:
+                cnt = int(dmap.get(cur_d, 0))
+                range_sum += cnt
+                trend_map[cur_d] = trend_map.get(cur_d, 0) + cnt
+                cur_d += timedelta(days=1)
+
+            today_cnt = int(dmap.get(end_d, 0))
+            weekly = build_weekly_series(dmap, end_d, num_days=7)
+            monthly = build_monthly_series(dmap, end_d, num_months=1)
+            etl_status = evaluate_etl_binary(dmap, end_d)
+            if etl_status == "Reached":
+                etl_reached_traps += 1
+
+            total_moths_range += range_sum
+            rows_out.append({
+                "id": t["id"],
+                "district": t["district"],
+                "state": t["state"],
+                "daily_count": today_cnt,
+                "weekly_count": weekly["total"],
+                "monthly_count": monthly["current_month_total"],
+                "range_moths": range_sum,
+                "etl_status": etl_status,
+                "status": t["status"],
+                "last_sync": t.get("last_sync") or "—",
+            })
+
+    daily_trend = []
+    peak_day_str = "—"
+    peak_day_count = 0
+    cur_d = start_d
+    while cur_d <= end_d:
+        cnt = int(trend_map.get(cur_d, 0))
+        if cnt >= peak_day_count and cnt > 0:
+            peak_day_count = cnt
+            peak_day_str = cur_d.strftime("%d %b")
+        daily_trend.append({
+            "date": cur_d.isoformat(),
+            "label": cur_d.strftime("%d %b"),
+            "count": cnt,
+        })
+        cur_d += timedelta(days=1)
+
+    avg_per_trap = round(total_moths_range / len(rows_out), 1) if rows_out else 0.0
+
+    return {
+        "from_date": start_d.isoformat(),
+        "to_date": end_d.isoformat(),
+        "summary": {
+            "total_moths": total_moths_range,
+            "peak_day": peak_day_str,
+            "peak_day_count": peak_day_count,
+            "etl_reached_traps": etl_reached_traps,
+            "total_traps": len(rows_out),
+            "avg_per_trap": avg_per_trap,
+        },
+        "daily_trend": daily_trend,
+        "rows": rows_out,
+    }
+
+
 @app.get("/api/logs")
-def view_incoming_logs():
-    """
-    Diagnostic endpoint to view raw incoming requests from physical traps.
-    """
-    if os.path.exists(LOG_PATH):
-        with open(LOG_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()[-50:]
-        return {"recent_logs": lines}
-    return {"recent_logs": []}
+def get_raw_logs():
+    if not os.path.exists(LOG_PATH):
+        return {"recent_logs": []}
+    with open(LOG_PATH, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    return {"recent_logs": lines[-40:]}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

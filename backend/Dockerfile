@@ -2,20 +2,21 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
+# Install minimal system dependencies for Pillow / ONNX Runtime / curl
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy source code
+# Copy backend source code and YOLO ONNX model
 COPY . .
 
 # Ensure storage directories exist
-RUN mkdir -p /app/uploads /app/data
+RUN mkdir -p /app/uploads /app/data /app/models
 
 EXPOSE 8000
 

@@ -1,48 +1,74 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import OverviewView from './components/OverviewView';
 import TrapView from './components/TrapView';
 import ReportsView from './components/ReportsView';
 import LoginPage from './components/LoginPage';
-import { USER_ROLES } from './data/authRoles';
+import { apiFetch, clearAuthSession, getAuthToken, setAuthSession } from './api';
 
 export default function App() {
-  // Authentication State: First user must login
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return sessionStorage.getItem('cicr_auth') === 'true';
+    return sessionStorage.getItem('cicr_auth') === 'true' && Boolean(getAuthToken());
   });
 
   const [currentUserRole, setCurrentUserRole] = useState(() => {
     const saved = sessionStorage.getItem('cicr_user_role');
     if (saved) {
       try {
-        const parsed = JSON.parse(saved);
-        const matched = USER_ROLES.find((r) => r.id === parsed.id);
-        if (matched) return matched;
-        return parsed;
+        return JSON.parse(saved);
       } catch (e) {
-        return USER_ROLES[0];
+        return null;
       }
     }
-    return USER_ROLES[0];
+    return null;
   });
 
   const [currentView, setCurrentView] = useState('overview');
   const [districtFilter, setDistrictFilter] = useState('All');
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
-  const handleLogin = (role) => {
-    setCurrentUserRole(role);
+  // Validate saved JWT session against backend on page load
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await apiFetch('/api/auth/me');
+        if (res.status === 401 && active) {
+          clearAuthSession();
+          setIsAuthenticated(false);
+          setCurrentUserRole(null);
+          return;
+        }
+        if (res.ok && active) {
+          const data = await res.json();
+          if (data?.user) {
+            setCurrentUserRole(data.user);
+            sessionStorage.setItem('cicr_user_role', JSON.stringify(data.user));
+          }
+        }
+      } catch (e) {
+        // Keep current state on transient network drop
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated]);
+
+  const handleLogin = (token, user) => {
+    setAuthSession(token, user);
+    setCurrentUserRole(user);
     setIsAuthenticated(true);
-    sessionStorage.setItem('cicr_auth', 'true');
-    sessionStorage.setItem('cicr_user_role', JSON.stringify(role));
+    setDistrictFilter(user?.district || 'All');
   };
 
   const handleLogout = () => {
+    clearAuthSession();
     setIsAuthenticated(false);
-    sessionStorage.removeItem('cicr_auth');
-    sessionStorage.removeItem('cicr_user_role');
+    setCurrentUserRole(null);
+    setCurrentView('overview');
   };
 
   const handleSelectDistrictFromOverview = (districtName) => {
@@ -50,15 +76,12 @@ export default function App() {
     setCurrentView('traps');
   };
 
-  // If not authenticated, show clean dedicated Login Page
-  if (!isAuthenticated) {
+  if (!isAuthenticated || !currentUserRole) {
     return <LoginPage onLogin={handleLogin} />;
   }
 
-  // Once authenticated, show clean, expansive dashboard
   return (
     <div className="min-h-screen bg-[#f3f5f0] flex flex-col antialiased font-sans text-[#1c2826] relative">
-      {/* Side Drawer Navigation */}
       <Sidebar
         currentView={currentView}
         setCurrentView={setCurrentView}
@@ -68,7 +91,6 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {/* Main Content Area - Balanced with comfortable breathing margins */}
       <main className="flex-1 w-full max-w-[1640px] mx-auto px-6 sm:px-8 lg:px-12 py-5 transition-all duration-300">
         <Header
           currentView={currentView}

@@ -1,5 +1,7 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import TrapModal from './TrapModal';
+import { apiFetch } from '../api';
+import { ALL_DISTRICTS, ALL_STATES, DISTRICTS_BY_STATE } from '../data/authRoles';
 
 export default function TrapView({ initialDistrictFilter = 'All', currentUserRole }) {
   const [searchTerm, setSearchTerm] = useState('');
@@ -10,81 +12,77 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
     currentUserRole?.district || initialDistrictFilter
   );
   const [selectedStatus, setSelectedStatus] = useState('All');
-  const [selectedIssue, setSelectedIssue] = useState('All');
-  const [selectedDate, setSelectedDate] = useState('Today');
+  const [selectedEtl, setSelectedEtl] = useState('All');
   const [activeModalTrap, setActiveModalTrap] = useState(null);
   const [trapsList, setTrapsList] = useState([]);
 
-  // Poll /api/traps every 5 seconds for live trap uploads (IMAI036CICR0120)
-  React.useEffect(() => {
-    let isMounted = true;
-    const fetchLiveTraps = async () => {
-      try {
-        const res = await fetch('/api/traps');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && Array.isArray(data.traps) && isMounted) {
-          const liveTrapsCards = data.traps.map((lt) => ({
-            id: lt.id,
-            fullName: lt.full_name || `Live Field Trap - ${lt.id}`,
-            district: lt.district || 'Hisar',
-            state: lt.state || 'Haryana',
-            moths: lt.moths !== undefined && lt.moths !== null ? lt.moths : 0,
-            risk: (lt.moths || 0) >= 8 ? 'High' : 'Low',
-            status: lt.status || 'Active',
-            issue: lt.issue || 'None',
-            temp: lt.temp !== null && lt.temp !== undefined ? String(lt.temp) : '—',
-            humidity: lt.humidity !== null && lt.humidity !== undefined ? String(lt.humidity) : '—',
-            pressure: lt.pressure !== null && lt.pressure !== undefined ? `${lt.pressure} hPa` : '—',
-            deviceSn: lt.device_sn || lt.id,
-            lastSync: lt.last_sync || 'Just now',
-            coords: '29.1800° N, 75.7500° E',
-            firmware: 'ESP8266 v2.4 Pro',
-            imageUrl: lt.image_url,
-            battery: lt.battery !== null && lt.battery !== undefined ? lt.battery : 0,
-            isLiveDemo: true,
-            detections: []
-          }));
+  const fetchLiveTraps = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/traps');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.traps)) {
+        const liveTrapsCards = data.traps.map((lt) => ({
+          id: lt.id,
+          fullName: lt.full_name || `Field Trap - ${lt.id}`,
+          village: lt.village || 'Field Station',
+          district: lt.district || 'Hisar',
+          state: lt.state || 'Haryana',
+          moths: lt.daily_moth_count !== undefined && lt.daily_moth_count !== null ? lt.daily_moth_count : (lt.moths || 0),
+          rawMothCount: lt.raw_moth_count !== undefined && lt.raw_moth_count !== null ? lt.raw_moth_count : 0,
+          nonTargetCount: lt.non_target_count !== undefined && lt.non_target_count !== null ? lt.non_target_count : 0,
+          etlStatus: lt.etl_status === 'Reached' ? 'Reached' : 'Not Reached',
+          consecutiveDays: lt.consecutive_days || 0,
+          currentBatchId: lt.current_batch_id || 1,
+          status: lt.status || 'Active',
+          issue: lt.issue || 'None',
+          temp: lt.temp !== null && lt.temp !== undefined ? String(lt.temp) : '—',
+          humidity: lt.humidity !== null && lt.humidity !== undefined ? String(lt.humidity) : '—',
+          pressure: lt.pressure !== null && lt.pressure !== undefined ? `${lt.pressure} hPa` : '—',
+          deviceSn: lt.device_sn || lt.id,
+          lastSync: lt.last_sync || 'Just now',
+          firmware: 'ESP8266 v2.4 Pro',
+          imageUrl: lt.image_url || '',
+          annotatedImageUrl: lt.annotated_image_url || '',
+          battery: lt.battery !== null && lt.battery !== undefined ? lt.battery : 0,
+          isLiveDemo: true,
+          detections: Array.isArray(lt.detections) ? lt.detections : [],
+        }));
 
-          setTrapsList(liveTrapsCards);
-          setActiveModalTrap((curr) =>
-            curr ? liveTrapsCards.find((t) => t.id === curr.id) || curr : null
-          );
-        }
-      } catch (err) {
-        // Silently keep current data on network error
+        setTrapsList(liveTrapsCards);
+        setActiveModalTrap((curr) =>
+          curr ? liveTrapsCards.find((t) => t.id === curr.id) || curr : null
+        );
       }
-    };
-
-    fetchLiveTraps();
-    const interval = setInterval(fetchLiveTraps, 5000);
-    return () => {
-      isMounted = false;
-      clearInterval(interval);
-    };
+    } catch (err) {
+      // Keep existing state on transient error
+    }
   }, []);
 
-  // Sync with role changes
   React.useEffect(() => {
-    if (currentUserRole?.state) {
-      setSelectedState(currentUserRole.state);
-    }
-    if (currentUserRole?.district) {
-      setSelectedDistrict(currentUserRole.district);
-    }
+    fetchLiveTraps();
+    const interval = setInterval(fetchLiveTraps, 5000);
+    return () => clearInterval(interval);
+  }, [fetchLiveTraps]);
+
+  React.useEffect(() => {
+    if (currentUserRole?.state) setSelectedState(currentUserRole.state);
+    if (currentUserRole?.district) setSelectedDistrict(currentUserRole.district);
   }, [currentUserRole]);
 
-  // Filtered traps
+  const visibleDistrictOptions = useMemo(() => {
+    if (currentUserRole?.district) return [currentUserRole.district];
+    if (selectedState !== 'All' && DISTRICTS_BY_STATE[selectedState]) {
+      return DISTRICTS_BY_STATE[selectedState];
+    }
+    return ALL_DISTRICTS;
+  }, [selectedState, currentUserRole]);
+
   const filteredTraps = useMemo(() => {
     return trapsList.filter((trap) => {
-      // Role scope lock
       if (currentUserRole?.state && trap.state !== currentUserRole.state) return false;
       if (currentUserRole?.district && trap.district !== currentUserRole.district) return false;
 
-      // Real-time live demo traps are ALWAYS visible at the top of the grid
-      if (trap.isLiveDemo && !searchTerm) return true;
-
-      // Search across ID (trap code), Full Name, District, State, Device S/N
       const searchLower = searchTerm.toLowerCase();
       const matchesSearch =
         !searchTerm ||
@@ -94,38 +92,21 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         trap.state.toLowerCase().includes(searchLower) ||
         (trap.deviceSn && trap.deviceSn.toLowerCase().includes(searchLower));
 
-      // State
       const matchesState = selectedState === 'All' || trap.state === selectedState;
-
-      // District
       const matchesDistrict = selectedDistrict === 'All' || trap.district === selectedDistrict;
-
-      // Status
       const matchesStatus = selectedStatus === 'All' || trap.status === selectedStatus;
+      const matchesEtl = selectedEtl === 'All' || trap.etlStatus === selectedEtl;
 
-      // Issue filter (matching user exact issue list)
-      const matchesIssue =
-        selectedIssue === 'All' ||
-        (trap.issue && trap.issue.toLowerCase() === selectedIssue.toLowerCase());
-
-      return matchesSearch && matchesState && matchesDistrict && matchesStatus && matchesIssue;
+      return matchesSearch && matchesState && matchesDistrict && matchesStatus && matchesEtl;
     });
-  }, [searchTerm, selectedState, selectedDistrict, selectedStatus, selectedIssue, currentUserRole, trapsList]);
+  }, [searchTerm, selectedState, selectedDistrict, selectedStatus, selectedEtl, currentUserRole, trapsList]);
 
-  // Fleet summary distribution metrics
   const fleetStats = useMemo(() => {
     const total = filteredTraps.length;
-    const active = filteredTraps.filter(
-      (t) => t.status === 'Active' && (!t.issue || t.issue === 'None')
-    ).length;
-    const faults = filteredTraps.filter(
-      (t) => t.issue && t.issue !== 'None'
-    ).length;
-    const totalMoths = filteredTraps.reduce(
-      (sum, t) => sum + (typeof t.moths === 'number' ? t.moths : 0),
-      0
-    );
-    return { total, active, faults, totalMoths };
+    const active = filteredTraps.filter((t) => t.status === 'Active').length;
+    const etlReached = filteredTraps.filter((t) => t.etlStatus === 'Reached').length;
+    const totalMoths = filteredTraps.reduce((sum, t) => sum + (t.moths || 0), 0);
+    return { total, active, etlReached, totalMoths };
   }, [filteredTraps]);
 
   const handleReset = () => {
@@ -133,46 +114,47 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
     setSelectedState(currentUserRole?.state || 'All');
     setSelectedDistrict(currentUserRole?.district || 'All');
     setSelectedStatus('All');
-    setSelectedIssue('All');
-    setSelectedDate('Today');
+    setSelectedEtl('All');
   };
 
   return (
     <div className="space-y-6">
-
-
-      {/* Filter Bar with Clean Native-Style Controls (No SVG Icons) */}
+      {/* Filter Bar */}
       <div className="bg-white rounded-2xl p-4 border-2 border-[#dbe3d8] shadow-xs flex flex-wrap items-center gap-3">
-        {/* Search */}
         <div className="relative flex-1 min-w-[220px]">
           <input
             type="text"
-            placeholder="Search trap code (e.g. Hisar BHR, Fazilka ABH), district..."
+            placeholder="Search trap ID (e.g. IMAI036CICRH0120), district, state..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full px-3.5 py-2 text-xs rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-medium placeholder-[#78887e] focus:outline-none focus:ring-2 focus:ring-[#165a39] focus:border-[#165a39]"
           />
         </div>
 
-        {/* State Filter */}
+        {/* State Filter (3 States) */}
         <div className="relative">
           <select
             value={selectedState}
             disabled={!!currentUserRole?.state}
-            onChange={(e) => setSelectedState(e.target.value)}
+            onChange={(e) => {
+              setSelectedState(e.target.value);
+              setSelectedDistrict('All');
+            }}
             className="appearance-none text-xs pl-3 pr-7 py-2 rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-semibold focus:outline-none focus:ring-2 focus:ring-[#165a39] cursor-pointer disabled:bg-gray-100 disabled:text-gray-600"
           >
             <option value="All">State: All</option>
-            <option value="Haryana">Haryana</option>
-            <option value="Punjab">Punjab</option>
-            <option value="Rajasthan">Rajasthan</option>
+            {ALL_STATES.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
           </select>
           <span className="text-[#78887e] text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
             ▼
           </span>
         </div>
 
-        {/* District Filter (7 Active Districts) */}
+        {/* District Filter (Exact 7 Districts) */}
         <div className="relative">
           <select
             value={selectedDistrict}
@@ -181,13 +163,27 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
             className="appearance-none text-xs pl-3 pr-7 py-2 rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-semibold focus:outline-none focus:ring-2 focus:ring-[#165a39] cursor-pointer disabled:bg-gray-100 disabled:text-gray-600"
           >
             <option value="All">District: All</option>
-            <option value="Hisar">Hisar</option>
-            <option value="Sirsa">Sirsa</option>
-            <option value="Fazilka">Fazilka</option>
-            <option value="Bathinda">Bathinda</option>
-            <option value="Muktsar">Muktsar</option>
-            <option value="Sri Ganganagar">Sri Ganganagar</option>
-            <option value="Hanumangarh">Hanumangarh</option>
+            {visibleDistrictOptions.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+          <span className="text-[#78887e] text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
+            ▼
+          </span>
+        </div>
+
+        {/* Binary ETL Filter */}
+        <div className="relative">
+          <select
+            value={selectedEtl}
+            onChange={(e) => setSelectedEtl(e.target.value)}
+            className="appearance-none text-xs pl-3 pr-7 py-2 rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-semibold focus:outline-none focus:ring-2 focus:ring-[#165a39] cursor-pointer"
+          >
+            <option value="All">ETL: All</option>
+            <option value="Reached">ETL: Reached</option>
+            <option value="Not Reached">ETL: Not Reached</option>
           </select>
           <span className="text-[#78887e] text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
             ▼
@@ -210,42 +206,6 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
           </span>
         </div>
 
-        {/* Issue Filter (Consists of the 5 requested hardware issues) */}
-        <div className="relative">
-          <select
-            value={selectedIssue}
-            onChange={(e) => setSelectedIssue(e.target.value)}
-            className="appearance-none text-xs pl-3 pr-7 py-2 rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-semibold focus:outline-none focus:ring-2 focus:ring-[#165a39] cursor-pointer"
-          >
-            <option value="All">Issue: All</option>
-            <option value="Internal board fault">Internal board fault</option>
-            <option value="Weather sensor fault">Weather sensor fault</option>
-            <option value="Power supply fault">Power supply fault</option>
-            <option value="4G dongle fault">4G dongle fault</option>
-            <option value="Trap offline">Trap offline</option>
-          </select>
-          <span className="text-[#78887e] text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
-            ▼
-          </span>
-        </div>
-
-        {/* Date Filter */}
-        <div className="relative">
-          <select
-            value={selectedDate}
-            onChange={(e) => setSelectedDate(e.target.value)}
-            className="appearance-none text-xs pl-3 pr-7 py-2 rounded-xl border border-[#cbd5c7] bg-[#fbfcfb] text-[#111827] font-semibold focus:outline-none focus:ring-2 focus:ring-[#165a39] cursor-pointer"
-          >
-            <option value="Today">Date: Today</option>
-            <option value="Yesterday">Date: Yesterday</option>
-            <option value="Last 7 Days">Date: Last 7 Days</option>
-          </select>
-          <span className="text-[#78887e] text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
-            ▼
-          </span>
-        </div>
-
-        {/* Reset Button */}
         <button
           onClick={handleReset}
           className="text-xs px-4 py-2 rounded-xl border border-[#165a39] text-[#165a39] hover:bg-[#165a39] hover:text-white font-bold transition-colors cursor-pointer"
@@ -254,11 +214,11 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         </button>
       </div>
 
-      {/* Fleet Overview Distribution Strip (No SVG Icons) */}
+      {/* Fleet Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
         <div className="bg-white rounded-2xl p-4 border-2 border-[#dbe3d8] shadow-xs flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">Filtered Fleet</div>
+            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">Monitored Fleet</div>
             <div className="text-2xl font-black text-[#111827] mt-1">
               {fleetStats.total} <span className="text-xs font-semibold text-[#78887e]">Traps</span>
             </div>
@@ -278,17 +238,17 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
 
         <div className="bg-white rounded-2xl p-4 border-2 border-[#dbe3d8] shadow-xs flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">Hardware Alerts</div>
-            <div className="text-2xl font-black text-amber-800 mt-1">
-              {fleetStats.faults} <span className="text-xs font-semibold text-amber-700">Faults</span>
+            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">ETL Reached</div>
+            <div className="text-2xl font-black text-red-700 mt-1">
+              {fleetStats.etlReached} <span className="text-xs font-semibold text-red-600">Alerts</span>
             </div>
           </div>
-          <span className="w-3 h-3 rounded-full bg-amber-500" />
+          <span className="w-3 h-3 rounded-full bg-red-500" />
         </div>
 
         <div className="bg-white rounded-2xl p-4 border-2 border-[#dbe3d8] shadow-xs flex items-center justify-between">
           <div>
-            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">Moths Caught</div>
+            <div className="text-[11px] font-bold text-[#55645a] uppercase tracking-wider">Today (6AM-6AM)</div>
             <div className="text-2xl font-black text-[#145334] mt-1">
               {fleetStats.totalMoths.toLocaleString()} <span className="text-xs font-semibold text-[#55645a]">PBW</span>
             </div>
@@ -297,108 +257,83 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         </div>
       </div>
 
-      {/* Unified Fleet Surveillance Grid (All Cards Visible Together) */}
+      {/* Trap Cards Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-4 gap-5">
         {filteredTraps.map((trap) => {
-          const hasFault = trap.issue && trap.issue !== 'None';
-
+          const isReached = trap.etlStatus === 'Reached';
           return (
             <div
               key={trap.id}
               onClick={() => setActiveModalTrap(trap)}
               className={`bg-white rounded-2xl border-2 ${
-                trap.isLiveDemo
-                  ? 'border-emerald-600 ring-2 ring-emerald-500/40 shadow-md'
-                  : 'border-[#d5ded2]'
+                isReached
+                  ? 'border-red-500 ring-2 ring-red-400/30 shadow-md'
+                  : 'border-emerald-600 ring-2 ring-emerald-500/30 shadow-md'
               } hover:border-[#145334] hover:shadow-lg transition-all duration-200 cursor-pointer overflow-hidden flex flex-col justify-between group`}
             >
               <div>
-                {/* 1. Header: Prominent Trap Code */}
-                <div className={`px-4 py-3 ${trap.isLiveDemo ? 'bg-emerald-50/80 border-b border-emerald-200' : 'bg-[#f8faf7] border-b border-[#e5ebe3]'} flex items-center justify-between`}>
-                  <div className="flex items-center gap-2">
-                    <div className="text-lg font-black tracking-tight text-[#145334]">
+                <div className="px-4 py-3 bg-emerald-50/80 border-b border-emerald-200 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-base font-black tracking-tight text-[#145334]">
                       {trap.id}
                     </div>
-                    {trap.isLiveDemo ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-600 text-white shadow-xs animate-pulse">
-                        ● LIVE FIELD TRAP
-                      </span>
-                    ) : trap.imageUrl ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-300 animate-pulse">
-                        ● LIVE IOT
-                      </span>
-                    ) : null}
-                  </div>
-
-                  {/* Fault badge only if actual hardware issue */}
-                  {hasFault && (
-                    <span className="px-2.5 py-0.5 rounded text-[10.5px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                      {trap.issue}
-                    </span>
-                  )}
-                </div>
-
-                {/* 2. Hero Catch Callout: Pink Bollworm */}
-                <div className="px-4 py-3 flex items-center justify-between border-b border-[#edf2ec] bg-white">
-                  <span className="text-xs font-black text-[#145334] uppercase tracking-wider">
-                    Pink Bollworm
-                  </span>
-                  <div className="text-2xl font-black text-[#145334] tracking-tight tnum">
-                    {trap.moths !== null ? trap.moths : '—'}
-                  </div>
-                </div>
-
-                {/* 3. High-Visibility Surveillance Telemetry List */}
-                <div className="p-3 bg-white divide-y divide-[#edf1ea] text-xs">
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Temperature</span>
-                    <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.temp !== null && trap.temp !== '—' ? `${trap.temp} °C` : '—'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Humidity</span>
-                    <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.humidity !== null && trap.humidity !== '—' ? `${trap.humidity} %` : '—'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Air Pressure</span>
-                    <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.pressure || '—'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Device S/N</span>
-                    <span className="text-xs font-extrabold text-[#111827]">
-                      {trap.deviceSn || trap.id}
-                    </span>
-                  </div>
-
-                  {trap.battery !== undefined && trap.battery !== null && (
-                    <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                      <span className="text-[11.5px] text-[#55645a] font-semibold">Battery</span>
-                      <span className="text-xs font-extrabold text-emerald-700">
-                        {trap.battery} %
-                      </span>
+                    <div className="text-[11px] font-semibold text-[#55645a]">
+                      {trap.district}, {trap.state}
                     </div>
-                  )}
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-black border shrink-0 ${
+                      isReached
+                        ? 'bg-red-100 text-red-700 border-red-300'
+                        : 'bg-emerald-100 text-[#145334] border-emerald-300'
+                    }`}
+                  >
+                    ETL: {trap.etlStatus}
+                  </span>
+                </div>
 
-                  <div className="flex items-center justify-between py-1.5 px-1 hover:bg-[#f8faf7] rounded transition-colors">
-                    <span className="text-[11.5px] text-[#55645a] font-semibold">Date &amp; Time</span>
-                    <span className="text-[11px] font-bold text-[#111827]">
-                      {trap.lastSync || '10-11-2026 08:40:17'}
+                {/* Daily Catch Callout */}
+                <div className="px-4 py-3 flex items-center justify-between border-b border-[#edf2ec] bg-white">
+                  <div>
+                    <span className="text-xs font-black text-[#145334] uppercase tracking-wider block">
+                      Pink Bollworm (Today)
                     </span>
+                    <span className="text-[10.5px] font-semibold text-[#78887e]">
+                      Sheet Total: {trap.rawMothCount} • Batch #{trap.currentBatchId}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-black text-[#145334] tracking-tight tnum">
+                    {trap.moths}
+                  </div>
+                </div>
+
+                {/* Telemetry Rows */}
+                <div className="p-3 bg-white divide-y divide-[#edf1ea] text-xs">
+                  <div className="flex items-center justify-between py-1.5 px-1">
+                    <span className="text-[11.5px] text-[#55645a] font-semibold">Temperature</span>
+                    <span className="text-xs font-extrabold text-[#111827]">{trap.temp} °C</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 px-1">
+                    <span className="text-[11.5px] text-[#55645a] font-semibold">Humidity</span>
+                    <span className="text-xs font-extrabold text-[#111827]">{trap.humidity} %</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 px-1">
+                    <span className="text-[11.5px] text-[#55645a] font-semibold">Air Pressure</span>
+                    <span className="text-xs font-extrabold text-[#111827]">{trap.pressure}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 px-1">
+                    <span className="text-[11.5px] text-[#55645a] font-semibold">Solar Power</span>
+                    <span className="text-xs font-extrabold text-emerald-700">{trap.battery} %</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 px-1">
+                    <span className="text-[11.5px] text-[#55645a] font-semibold">Last Sync</span>
+                    <span className="text-[11px] font-bold text-[#111827]">{trap.lastSync}</span>
                   </div>
                 </div>
               </div>
 
-              {/* 4. Card Footer Inspection Action (Click to View Camera Inspection & Diagnostics) */}
               <div className="px-4 py-2.5 bg-[#fbfcfb] border-t border-[#edf2ec] text-center text-xs font-extrabold text-[#145334] group-hover:bg-[#f0f6f1] transition-colors">
-                View Camera Inspection &amp; Diagnostics →
+                Inspect YOLO Photo &amp; Sticky Liner →
               </div>
             </div>
           );
@@ -408,7 +343,9 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
       {filteredTraps.length === 0 && (
         <div className="bg-white rounded-2xl p-12 text-center border-2 border-[#dbe3d8]">
           <div className="text-base font-bold text-[#111827]">No traps match current filters</div>
-          <p className="text-xs font-medium text-[#55645a] mt-1">Try adjusting the Issue or District filters</p>
+          <p className="text-xs font-medium text-[#55645a] mt-1">
+            Traps assigned to your jurisdiction will appear here automatically once online.
+          </p>
           <button
             onClick={handleReset}
             className="mt-3 text-xs font-bold text-[#145334] underline cursor-pointer"
@@ -418,9 +355,13 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         </div>
       )}
 
-      {/* Detail Modal */}
       {activeModalTrap && (
-        <TrapModal trap={activeModalTrap} onClose={() => setActiveModalTrap(null)} />
+        <TrapModal
+          trap={activeModalTrap}
+          currentUserRole={currentUserRole}
+          onRefresh={fetchLiveTraps}
+          onClose={() => setActiveModalTrap(null)}
+        />
       )}
     </div>
   );

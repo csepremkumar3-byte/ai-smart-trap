@@ -31,3 +31,9 @@ lerna-debug.log*
 *.sw?
 .DS_Store
 Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+backend/data/*.db
+backend/data/*.json

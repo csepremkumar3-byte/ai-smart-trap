@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import { authenticateUser } from '../data/authRoles';
 import { Lock, User, Eye, EyeOff, AlertCircle, ArrowRight } from 'lucide-react';
 
 export default function LoginPage({ onLogin }) {
@@ -9,31 +8,43 @@ export default function LoginPage({ onLogin }) {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
 
-    if (!username.trim()) {
-      setError('Please enter your username.');
+    if (!username.trim() || !password.trim()) {
+      setError('Please enter both username and password.');
       return;
     }
 
     setIsSubmitting(true);
-    setTimeout(() => {
-      const res = authenticateUser(username, password);
-      setIsSubmitting(false);
-      if (res.success) {
-        onLogin(res.user);
-      } else {
-        setError(res.error);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: username.trim(),
+          password: password.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || 'Invalid username or password.');
+        setIsSubmitting(false);
+        return;
       }
-    }, 200);
+      onLogin(data.token, data.user);
+    } catch (err) {
+      setError('Unable to connect to authentication server. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <div className="min-h-screen bg-[#f3f5f0] flex items-center justify-center p-4 sm:p-6 font-sans text-[#1c2826]">
       <div className="w-full max-w-md bg-white rounded-3xl border border-[#e2e7df] shadow-lg p-7 sm:p-9 space-y-6">
-        {/* Clean Header */}
+        {/* Header */}
         <div className="text-center space-y-3">
           <img
             src="/cicr-logo.png"
@@ -45,7 +56,7 @@ export default function LoginPage({ onLogin }) {
               AI Smart Trap
             </h1>
             <p className="text-xs text-[#5f6e63] mt-0.5 font-medium">
-              AI Pink Bollworm Monitoring
+              ICAR-CICR Pink Bollworm Surveillance Portal
             </p>
           </div>
         </div>
@@ -58,27 +69,26 @@ export default function LoginPage({ onLogin }) {
           </div>
         )}
 
-        {/* Clean Credentials Form */}
+        {/* Credentials Form */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Username Input */}
           <div>
             <label className="text-xs font-bold text-[#1c2826] block mb-1.5">
-              Username
+              Officer Username
             </label>
             <div className="relative">
               <User className="w-4 h-4 text-[#78887e] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 required
+                autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter username"
+                placeholder="e.g. admin, punjab, hisar..."
                 className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-[#d5ded2] bg-[#fbfcfb] text-xs font-semibold text-[#1c2826] placeholder-[#94a398] focus:outline-none focus:ring-1 focus:ring-[#145334] focus:border-[#145334]"
               />
             </div>
           </div>
 
-          {/* Password Input */}
           <div>
             <label className="text-xs font-bold text-[#1c2826] block mb-1.5">
               Password
@@ -88,6 +98,7 @@ export default function LoginPage({ onLogin }) {
               <input
                 type={showPassword ? 'text' : 'password'}
                 required
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter password"
@@ -103,7 +114,6 @@ export default function LoginPage({ onLogin }) {
             </div>
           </div>
 
-          {/* Submit Button */}
           <button
             type="submit"
             disabled={isSubmitting}
@@ -113,6 +123,10 @@ export default function LoginPage({ onLogin }) {
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </form>
+
+        <div className="pt-3 border-t border-[#edf1ea] text-center text-[11px] text-[#78887e] font-medium">
+          Role-Based Access: Overall National • 3 States • 7 Districts
+        </div>
       </div>
     </div>
   );

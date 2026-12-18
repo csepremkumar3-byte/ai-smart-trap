@@ -1,17 +1,42 @@
-version: '3.8'
-
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-smart-trap-postgres
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cicr_traps}
+      POSTGRES_USER: ${POSTGRES_USER:-cicr_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CicrTrapPg2026!}
+      TZ: Asia/Kolkata
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cicr_admin} -d ${POSTGRES_DB:-cicr_traps}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: ai-smart-trap-backend
     restart: always
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cicr_admin}:${POSTGRES_PASSWORD:-CicrTrapPg2026!}@postgres:5432/${POSTGRES_DB:-cicr_traps}
+      JWT_SECRET: ${JWT_SECRET:-cicr-pbw-jwt-secret-2026-change-in-prod}
+      YOLO_MODEL_PATH: /app/models/best.onnx
+      YOLO_CONF_THRESHOLD: "0.25"
+      YOLO_IOU_THRESHOLD: "0.45"
+      TZ: Asia/Kolkata
     volumes:
       - uploads_data:/app/uploads
       - db_data:/app/data
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   frontend:
     build:
@@ -25,5 +50,6 @@ services:
       - backend
 
 volumes:
+  pg_data:
   uploads_data:
   db_data:
