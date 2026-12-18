@@ -43,7 +43,7 @@ export default function Header({ currentView, onOpenDrawer, currentUserRole, onL
 
         <div className="h-6 w-px bg-[#dbe3d8]" />
 
-        <h2 className="text-xl sm:text-2xl font-black tracking-tight text-[#111827] leading-none">
+        <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-[#111c17] leading-none">
           {getHeaderTitle()}
         </h2>
       </div>
