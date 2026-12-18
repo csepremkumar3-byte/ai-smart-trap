@@ -242,7 +242,10 @@ def fetch_all(conn, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
     sql = _adapt_sql(sql)
     if is_postgres():
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(sql, params)
+            if params:
+                cur.execute(sql, params)
+            else:
+                cur.execute(sql)
             return [dict(r) for r in cur.fetchall()]
     else:
         cur = conn.cursor()
@@ -254,7 +257,10 @@ def fetch_one(conn, sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
     sql = _adapt_sql(sql)
     if is_postgres():
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(sql, params)
+            if params:
+                cur.execute(sql, params)
+            else:
+                cur.execute(sql)
             row = cur.fetchone()
             return dict(row) if row else None
     else:
@@ -268,7 +274,10 @@ def execute(conn, sql: str, params: tuple = ()) -> None:
     sql = _adapt_sql(sql)
     if is_postgres():
         with conn.cursor() as cur:
-            cur.execute(sql, params)
+            if params:
+                cur.execute(sql, params)
+            else:
+                cur.execute(sql)
     else:
         cur = conn.cursor()
         cur.execute(sql, params)
@@ -418,4 +427,4 @@ def init_db() -> None:
                 )
 
         # Remove any stale placeholder photo paths
-        execute(conn, "UPDATE traps SET image_url = '' WHERE image_url LIKE '/trap-inspection-images/%'")
+        execute(conn, "UPDATE traps SET image_url = '' WHERE image_url LIKE %s", ("/trap-inspection-images/%",))
