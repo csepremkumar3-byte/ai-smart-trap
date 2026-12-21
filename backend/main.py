@@ -2,10 +2,11 @@ import os
 import json
 import base64
 import shutil
+import tempfile
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -867,6 +868,45 @@ def reanalyze_trap_photo(
         "annotated_image_url": ann_rel,
         "detections": result["detections"],
         "etl": summary,
+    }
+
+
+@app.post("/api/verify-image")
+async def verify_uploaded_image(
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Run YOLO11m ONNX on a user-uploaded photo for on-demand verification without modifying trap ETL."""
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image size must be under 25 MB.")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        raw_path = os.path.join(tmp_dir, "upload_input.jpg")
+        ann_path = os.path.join(tmp_dir, "upload_detected.jpg")
+        with open(raw_path, "wb") as f:
+            f.write(raw_bytes)
+
+        try:
+            result = detector.detect(raw_path, annotated_output_path=ann_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}")
+
+        if not result.get("ok"):
+            raise HTTPException(status_code=500, detail=f"Detection failed: {result.get('error')}")
+
+        with open(ann_path, "rb") as af:
+            ann_b64 = base64.b64encode(af.read()).decode("ascii")
+
+    return {
+        "status": "OK",
+        "filename": file.filename or "uploaded_image.jpg",
+        "pbw_count": result["pbw_count"],
+        "non_target_count": result["non_target_count"],
+        "detections": result["detections"],
+        "annotated_image_data_url": f"data:image/jpeg;base64,{ann_b64}",
     }
 
 
