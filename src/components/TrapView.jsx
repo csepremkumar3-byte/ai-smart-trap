@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import TrapModal from './TrapModal';
+import AssignTrapModal from './AssignTrapModal';
 import { apiFetch } from '../api';
 import { ALL_DISTRICTS, ALL_STATES, DISTRICTS_BY_STATE } from '../data/authRoles';
 
@@ -14,7 +15,9 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
   const [selectedStatus, setSelectedStatus] = useState('All');
   const [selectedEtl, setSelectedEtl] = useState('All');
   const [activeModalTrap, setActiveModalTrap] = useState(null);
+  const [isAssignOpen, setIsAssignOpen] = useState(false);
   const [trapsList, setTrapsList] = useState([]);
+  const isOverallAdmin = currentUserRole?.role_level === 'overall';
 
   const fetchLiveTraps = useCallback(async () => {
     try {
@@ -212,6 +215,16 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
         >
           Reset
         </button>
+
+        {isOverallAdmin && (
+          <button
+            type="button"
+            onClick={() => setIsAssignOpen(true)}
+            className="text-xs px-4 py-2 rounded-xl bg-[#145334] text-white hover:bg-[#0f4028] font-semibold transition-colors cursor-pointer"
+          >
+            Assign Trap
+          </button>
+        )}
       </div>
 
       {/* Fleet Summary Strip */}
@@ -345,6 +358,14 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
           currentUserRole={currentUserRole}
           onRefresh={fetchLiveTraps}
           onClose={() => setActiveModalTrap(null)}
+        />
+      )}
+
+      {isAssignOpen && isOverallAdmin && (
+        <AssignTrapModal
+          traps={trapsList}
+          onSaved={fetchLiveTraps}
+          onClose={() => setIsAssignOpen(false)}
         />
       )}
     </div>
