@@ -26,7 +26,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-cicr_admin}:${POSTGRES_PASSWORD:-CicrTrapPg2026!}@postgres:5432/${POSTGRES_DB:-cicr_traps}
       JWT_SECRET: ${JWT_SECRET:-cicr-pbw-jwt-secret-2026-change-in-prod}
       YOLO_MODEL_PATH: /app/models/best.onnx
-      YOLO_CONF_THRESHOLD: "0.25"
+      YOLO_CONF_THRESHOLD: "0.40"
       YOLO_IOU_THRESHOLD: "0.45"
       TZ: Asia/Kolkata
     volumes:

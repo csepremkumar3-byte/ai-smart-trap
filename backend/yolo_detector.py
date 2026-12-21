@@ -38,7 +38,7 @@ DEFAULT_MODEL_PATH = os.getenv(
     "YOLO_MODEL_PATH",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "best.onnx"),
 )
-DEFAULT_CONF = float(os.getenv("YOLO_CONF_THRESHOLD", "0.25"))
+DEFAULT_CONF = float(os.getenv("YOLO_CONF_THRESHOLD", "0.40"))
 DEFAULT_IOU = float(os.getenv("YOLO_IOU_THRESHOLD", "0.45"))
 
 
@@ -137,6 +137,8 @@ class PinkBollwormDetector:
             "available": loaded,
             "model_path": self.model_path,
             "input_size": INPUT_SIZE,
+            "conf_threshold": DEFAULT_CONF,
+            "iou_threshold": DEFAULT_IOU,
             "pbw_class_id": PBW_CLASS_ID,
             "classes": CLASS_NAMES,
             "error": self._load_error,
@@ -242,12 +244,15 @@ class PinkBollwormDetector:
         annotated = img.copy()
         draw = ImageDraw.Draw(annotated)
         font = ImageFont.load_default()
-        line_w = max(2, int(round(min(img.size) / 360)))
+        pbw_line_w = max(3, int(round(min(img.size) / 280)))
+        nt_line_w = max(2, int(round(min(img.size) / 480)))
 
-        for det in detections:
+        # Draw Non-Target (Blue, thinner) first so Pink Bollworm (Red, thicker) always sits on top
+        for det in reversed(detections):
             x1, y1, x2, y2 = det["bbox"]
             is_pbw = det["is_pbw"]
-            color = (220, 38, 38) if is_pbw else (217, 119, 6)  # Crimson for PBW, Amber for Non-Target
+            color = (220, 38, 38) if is_pbw else (37, 99, 235)  # Red for PBW, Blue for Non-Target
+            line_w = pbw_line_w if is_pbw else nt_line_w
             tag = f"PBW {int(det['confidence'] * 100)}%" if is_pbw else f"{det['label']} {int(det['confidence'] * 100)}%"
 
             draw.rectangle([x1, y1, x2, y2], outline=color, width=line_w)
@@ -257,7 +262,7 @@ class PinkBollwormDetector:
             draw.text((x1 + 4, text_y + 2), tag, fill=(255, 255, 255), font=font)
 
         # Clean top-left summary pill
-        banner = f"ICAR-CICR YOLO11m | PBW: {pbw_count} | Non-Target: {non_target_count}"
+        banner = f"PBW (Red): {pbw_count} | Non-Target (Blue): {non_target_count}"
         banner_w = len(banner) * 7 + 20
         draw.rectangle([12, 12, 12 + banner_w, 38], fill=(20, 83, 52))
         draw.text((22, 19), banner, fill=(255, 255, 255), font=font)
