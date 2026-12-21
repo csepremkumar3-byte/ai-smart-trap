@@ -348,9 +348,25 @@ def init_db() -> None:
                 net_new_moths INTEGER NOT NULL DEFAULT 0,
                 image_url TEXT DEFAULT '',
                 annotated_image_url TEXT DEFAULT '',
-                detections_json TEXT DEFAULT '[]'
+                detections_json TEXT DEFAULT '[]',
+                temp REAL DEFAULT 0.0,
+                humidity REAL DEFAULT 0.0,
+                pressure REAL DEFAULT 0.0,
+                battery REAL DEFAULT 0.0
             )
         """)
+
+        # Safe additive migration for existing PostgreSQL / SQLite databases
+        if is_postgres():
+            for col in ("temp", "humidity", "pressure", "battery"):
+                execute(conn, f"ALTER TABLE trap_captures ADD COLUMN IF NOT EXISTS {col} REAL DEFAULT 0.0")
+        else:
+            existing_cols = {
+                r["name"] for r in fetch_all(conn, "PRAGMA table_info(trap_captures)")
+            }
+            for col in ("temp", "humidity", "pressure", "battery"):
+                if col not in existing_cols:
+                    execute(conn, f"ALTER TABLE trap_captures ADD COLUMN {col} REAL DEFAULT 0.0")
 
         execute(conn, f"""
             CREATE TABLE IF NOT EXISTS sticky_liner_changes (

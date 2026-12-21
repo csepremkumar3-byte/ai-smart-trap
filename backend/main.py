@@ -163,8 +163,12 @@ def _record_capture_and_run_etl(
     image_rel_url: str = "",
     annotated_rel_url: str = "",
     detections: Optional[List[Dict[str, Any]]] = None,
+    temp: float = 0.0,
+    humidity: float = 0.0,
+    pressure: float = 0.0,
+    battery: float = 0.0,
 ) -> Dict[str, Any]:
-    """Insert capture row using anti-flicker high-water mark & refresh binary ETL."""
+    """Insert capture row (with associated weather snapshot) using anti-flicker high-water mark & refresh binary ETL."""
     trap = fetch_one(
         conn,
         "SELECT current_batch_id, current_batch_max FROM traps WHERE id = %s",
@@ -191,9 +195,10 @@ def _record_capture_and_run_etl(
         INSERT INTO trap_captures (
             trap_id, batch_id, captured_at, trap_day, ist_hour, trap_hour_index,
             raw_yolo_count, non_target_count, batch_max_after, net_new_moths,
-            image_url, annotated_image_url, detections_json
+            image_url, annotated_image_url, detections_json,
+            temp, humidity, pressure, battery
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             trap_id,
@@ -209,6 +214,10 @@ def _record_capture_and_run_etl(
             image_rel_url,
             annotated_rel_url,
             json.dumps(detections or []),
+            float(temp),
+            float(humidity),
+            float(pressure),
+            float(battery),
         ),
     )
 
@@ -494,96 +503,183 @@ async def universal_trap_upload(request: Request):
             annotated_rel_url = f"/uploads/{ann_filename}"
 
     etl_summary: Optional[Dict[str, Any]] = None
+    is_image_update = bool(image_rel_url or explicit_moths_val is not None)
+    has_weather = any(v is not None for v in (temp_val, humidity_val, pressure_val, battery_val))
+    synced_weather: Optional[Dict[str, float]] = None
+
     with get_conn() as conn:
         existing = fetch_one(
             conn,
             "SELECT * FROM traps WHERE id = %s",
             (trap_id,),
         )
-
-        final_temp = temp_val if temp_val is not None else (float(existing["temp"]) if existing and existing["temp"] is not None else 0.0)
-        final_humidity = humidity_val if humidity_val is not None else (float(existing["humidity"]) if existing and existing["humidity"] is not None else 0.0)
-        final_pressure = pressure_val if pressure_val is not None else (float(existing["pressure"]) if existing and existing["pressure"] is not None else 0.0)
-        final_battery = battery_val if battery_val is not None else (float(existing["battery"]) if existing and existing["battery"] is not None else 0.0)
-
-        existing_img = (
-            existing["image_url"]
-            if existing and existing.get("image_url") and not str(existing["image_url"]).startswith("/trap-inspection-images/")
-            else ""
+        latest_tel = fetch_one(
+            conn,
+            """
+            SELECT temp, humidity, pressure, battery
+            FROM telemetry_logs
+            WHERE trap_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (trap_id,),
         )
-        final_image = image_rel_url if image_rel_url else existing_img
-        final_annotated = annotated_rel_url if annotated_rel_url else (existing["annotated_image_url"] if existing else "")
 
-        if not existing:
-            execute(
-                conn,
-                """
-                INSERT INTO traps (
-                    id, device_sn, full_name, village, district, state,
-                    temp, humidity, pressure, battery, issue, last_sync,
-                    image_url, annotated_image_url, status
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    trap_id,
-                    device_sn,
-                    f"Field Trap - {trap_id}",
-                    "Field Station",
-                    "Hisar",
-                    "Haryana",
-                    final_temp,
-                    final_humidity,
-                    final_pressure,
-                    final_battery,
-                    "None",
-                    timestamp_str,
-                    final_image,
-                    final_annotated,
-                    "Active",
-                ),
+        # 1. Buffer any incoming ESP8266 weather reading silently into telemetry_logs
+        if has_weather:
+            buf_temp = temp_val if temp_val is not None else (
+                float(latest_tel["temp"]) if latest_tel and latest_tel.get("temp") is not None
+                else (float(existing["temp"]) if existing and existing.get("temp") is not None else 0.0)
             )
-        else:
-            execute(
-                conn,
-                """
-                UPDATE traps
-                SET temp = %s,
-                    humidity = %s,
-                    pressure = %s,
-                    battery = %s,
-                    issue = 'None',
-                    last_sync = %s,
-                    image_url = %s,
-                    annotated_image_url = %s,
-                    status = 'Active'
-                WHERE id = %s
-                """,
-                (
-                    final_temp,
-                    final_humidity,
-                    final_pressure,
-                    final_battery,
-                    timestamp_str,
-                    final_image,
-                    final_annotated,
-                    trap_id,
-                ),
+            buf_humidity = humidity_val if humidity_val is not None else (
+                float(latest_tel["humidity"]) if latest_tel and latest_tel.get("humidity") is not None
+                else (float(existing["humidity"]) if existing and existing.get("humidity") is not None else 0.0)
             )
-
-        # Log weather telemetry when weather fields are present
-        if any(v is not None for v in (temp_val, humidity_val, pressure_val, battery_val)):
+            buf_pressure = pressure_val if pressure_val is not None else (
+                float(latest_tel["pressure"]) if latest_tel and latest_tel.get("pressure") is not None
+                else (float(existing["pressure"]) if existing and existing.get("pressure") is not None else 0.0)
+            )
+            buf_battery = battery_val if battery_val is not None else (
+                float(latest_tel["battery"]) if latest_tel and latest_tel.get("battery") is not None
+                else (float(existing["battery"]) if existing and existing.get("battery") is not None else 0.0)
+            )
             execute(
                 conn,
                 """
                 INSERT INTO telemetry_logs (trap_id, temp, humidity, pressure, battery, recorded_at)
                 VALUES (%s, %s, %s, %s, %s, %s)
                 """,
-                (trap_id, final_temp, final_humidity, final_pressure, final_battery, now.isoformat()),
+                (trap_id, buf_temp, buf_humidity, buf_pressure, buf_battery, now.isoformat()),
             )
+            latest_tel = {
+                "temp": buf_temp,
+                "humidity": buf_humidity,
+                "pressure": buf_pressure,
+                "battery": buf_battery,
+            }
 
-        # Record photo capture & update 6 AM -> 6 AM ETL when an image (or explicit moth count) arrived
-        if image_rel_url or explicit_moths_val is not None:
+        # 2. Weather-only ESP8266 ping (no photo): do NOT overwrite displayed website trap values!
+        #    Only register a brand-new trap row if it does not exist yet; wait for hourly photo to publish weather + photo together.
+        if not is_image_update:
+            if not existing:
+                execute(
+                    conn,
+                    """
+                    INSERT INTO traps (
+                        id, device_sn, full_name, village, district, state,
+                        temp, humidity, pressure, battery, issue, last_sync,
+                        image_url, annotated_image_url, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        trap_id,
+                        device_sn,
+                        f"Field Trap - {trap_id}",
+                        "Field Station",
+                        "Hisar",
+                        "Haryana",
+                        float(latest_tel["temp"]) if latest_tel else 0.0,
+                        float(latest_tel["humidity"]) if latest_tel else 0.0,
+                        float(latest_tel["pressure"]) if latest_tel else 0.0,
+                        float(latest_tel["battery"]) if latest_tel else 0.0,
+                        "None",
+                        "",
+                        "",
+                        "",
+                        "Active",
+                    ),
+                )
+        else:
+            # 3. Hourly Image Update arrived: attach latest buffered ESP8266 weather & update website atomically!
+            final_temp = temp_val if temp_val is not None else (
+                float(latest_tel["temp"]) if latest_tel and latest_tel.get("temp") is not None
+                else (float(existing["temp"]) if existing and existing.get("temp") is not None else 0.0)
+            )
+            final_humidity = humidity_val if humidity_val is not None else (
+                float(latest_tel["humidity"]) if latest_tel and latest_tel.get("humidity") is not None
+                else (float(existing["humidity"]) if existing and existing.get("humidity") is not None else 0.0)
+            )
+            final_pressure = pressure_val if pressure_val is not None else (
+                float(latest_tel["pressure"]) if latest_tel and latest_tel.get("pressure") is not None
+                else (float(existing["pressure"]) if existing and existing.get("pressure") is not None else 0.0)
+            )
+            final_battery = battery_val if battery_val is not None else (
+                float(latest_tel["battery"]) if latest_tel and latest_tel.get("battery") is not None
+                else (float(existing["battery"]) if existing and existing.get("battery") is not None else 0.0)
+            )
+            synced_weather = {
+                "temp": final_temp,
+                "humidity": final_humidity,
+                "pressure": final_pressure,
+                "battery": final_battery,
+            }
+
+            existing_img = (
+                existing["image_url"]
+                if existing and existing.get("image_url") and not str(existing["image_url"]).startswith("/trap-inspection-images/")
+                else ""
+            )
+            final_image = image_rel_url if image_rel_url else existing_img
+            final_annotated = annotated_rel_url if annotated_rel_url else (existing["annotated_image_url"] if existing else "")
+
+            if not existing:
+                execute(
+                    conn,
+                    """
+                    INSERT INTO traps (
+                        id, device_sn, full_name, village, district, state,
+                        temp, humidity, pressure, battery, issue, last_sync,
+                        image_url, annotated_image_url, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        trap_id,
+                        device_sn,
+                        f"Field Trap - {trap_id}",
+                        "Field Station",
+                        "Hisar",
+                        "Haryana",
+                        final_temp,
+                        final_humidity,
+                        final_pressure,
+                        final_battery,
+                        "None",
+                        timestamp_str,
+                        final_image,
+                        final_annotated,
+                        "Active",
+                    ),
+                )
+            else:
+                execute(
+                    conn,
+                    """
+                    UPDATE traps
+                    SET temp = %s,
+                        humidity = %s,
+                        pressure = %s,
+                        battery = %s,
+                        issue = 'None',
+                        last_sync = %s,
+                        image_url = %s,
+                        annotated_image_url = %s,
+                        status = 'Active'
+                    WHERE id = %s
+                    """,
+                    (
+                        final_temp,
+                        final_humidity,
+                        final_pressure,
+                        final_battery,
+                        timestamp_str,
+                        final_image,
+                        final_annotated,
+                        trap_id,
+                    ),
+                )
+
             raw_pbw = (
                 int(yolo_result["pbw_count"])
                 if yolo_result and yolo_result.get("ok")
@@ -600,6 +696,10 @@ async def universal_trap_upload(request: Request):
                 image_rel_url=image_rel_url or "",
                 annotated_rel_url=annotated_rel_url,
                 detections=detections,
+                temp=final_temp,
+                humidity=final_humidity,
+                pressure=final_pressure,
+                battery=final_battery,
             )
 
     if "CICRAIIO.aspx" in request.url.path:
@@ -618,6 +718,8 @@ async def universal_trap_upload(request: Request):
         resp["daily_moth_count"] = etl_summary["daily_moth_count"]
         resp["etl_status"] = etl_summary["etl_status"]
         resp["annotated_image_url"] = annotated_rel_url
+    if synced_weather:
+        resp["weather"] = synced_weather
     return resp
 
 
@@ -858,6 +960,10 @@ def reanalyze_trap_photo(
             image_rel_url=img_url,
             annotated_rel_url=ann_rel,
             detections=result["detections"],
+            temp=float(trap.get("temp") or 0.0),
+            humidity=float(trap.get("humidity") or 0.0),
+            pressure=float(trap.get("pressure") or 0.0),
+            battery=float(trap.get("battery") or 0.0),
         )
 
     return {

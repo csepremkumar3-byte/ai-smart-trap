@@ -19,7 +19,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{tmp_db}"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from db import ALL_DISTRICTS, ALL_STATES, DISTRICTS_BY_STATE, execute, get_conn, init_db
+from db import ALL_DISTRICTS, ALL_STATES, DISTRICTS_BY_STATE, execute, fetch_one, get_conn, init_db
 from auth import authenticate_credentials, can_access_trap, create_jwt, decode_jwt
 from etl import (
     IST,
@@ -202,8 +202,74 @@ def test_rbac_11_roles_and_scoping():
     print("[PASS] All 11 RBAC accounts, JWT signing/verification, and 3-state / 7-district isolation verified")
 
 
+def test_weather_buffered_until_hourly_photo():
+    import io
+    from PIL import Image
+    from fastapi.testclient import TestClient
+
+    os.environ["UPLOADS_DIR"] = os.path.join(tempfile.gettempdir(), "cicr_test_uploads")
+    import main
+
+    client = TestClient(main.app)
+    tid = "IMAI036CICRH0120"
+
+    # 1. ESP8266 sends weather #1 (29.5 C, 61.0 %, 965 hPa) before first hourly photo
+    r1 = client.get(f"/CICRAIIO.aspx?ID={tid}&C1=29.5&C2=61.0&C3=965.0&C4=100")
+    assert r1.status_code == 200 and r1.text == "OK"
+
+    # 2. First hourly photo arrives -> attaches buffered 29.5 C weather atomically
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (240, 240, 235)).save(buf, "JPEG")
+    buf.seek(0)
+    r2 = client.post(
+        f"/Mycamera.aspx?D={tid}",
+        files={"file": ("IMAI036CICRH0120.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert body2["weather"]["temp"] == 29.5
+    assert body2["weather"]["humidity"] == 61.0
+    assert body2["weather"]["pressure"] == 965.0
+
+    with get_conn() as conn:
+        t_after_1 = fetch_one(conn, "SELECT temp, humidity, pressure, last_sync FROM traps WHERE id = %s", (tid,))
+        cap_1 = fetch_one(conn, "SELECT temp, humidity, pressure FROM trap_captures WHERE trap_id = %s ORDER BY id DESC LIMIT 1", (tid,))
+    assert t_after_1["temp"] == 29.5 and cap_1["temp"] == 29.5
+    sync_1 = t_after_1["last_sync"]
+    assert sync_1 != ""
+
+    # 3. ESP8266 sends mid-hour weather #2 (32.4 C, 49.0 %, 963 hPa) -> buffered silently, website NOT changed!
+    r3 = client.get(f"/CICRAIIO.aspx?ID={tid}&C1=32.4&C2=49.0&C3=963.0&C4=98")
+    assert r3.status_code == 200 and r3.text == "OK"
+
+    with get_conn() as conn:
+        t_mid = fetch_one(conn, "SELECT temp, humidity, pressure, last_sync FROM traps WHERE id = %s", (tid,))
+    assert t_mid["temp"] == 29.5, f"Expected temp to stay 29.5 until next photo, got {t_mid['temp']}"
+    assert t_mid["humidity"] == 61.0
+    assert t_mid["last_sync"] == sync_1
+
+    # 4. Next hourly photo arrives -> website weather + photo + capture snapshot update together to 32.4 C!
+    r4 = client.post(
+        f"/Mycamera.aspx?D={tid}",
+        files={"file": ("IMAI036CICRH0120.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert r4.status_code == 200
+    body4 = r4.json()
+    assert body4["weather"]["temp"] == 32.4
+    assert body4["weather"]["humidity"] == 49.0
+    assert body4["weather"]["pressure"] == 963.0
+
+    with get_conn() as conn:
+        t_after_2 = fetch_one(conn, "SELECT temp, humidity, pressure FROM traps WHERE id = %s", (tid,))
+        cap_2 = fetch_one(conn, "SELECT temp, humidity, pressure FROM trap_captures WHERE trap_id = %s ORDER BY id DESC LIMIT 1", (tid,))
+    assert t_after_2["temp"] == 32.4 and t_after_2["humidity"] == 49.0
+    assert cap_2["temp"] == 32.4 and cap_2["pressure"] == 963.0
+    print("[PASS] ESP8266 weather silently buffered & published atomically with each hourly photo upload")
+
+
 if __name__ == "__main__":
     test_6am_to_6am_boundary()
     test_30_day_continuous_etl_case()
     test_rbac_11_roles_and_scoping()
+    test_weather_buffered_until_hourly_photo()
     print("ALL VERIFICATION TESTS PASSED!")
