@@ -38,8 +38,8 @@ DEFAULT_MODEL_PATH = os.getenv(
     "YOLO_MODEL_PATH",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "best.onnx"),
 )
-DEFAULT_CONF = float(os.getenv("YOLO_CONF_THRESHOLD", "0.40"))
-DEFAULT_IOU = float(os.getenv("YOLO_IOU_THRESHOLD", "0.45"))
+DEFAULT_CONF = float(os.getenv("YOLO_CONF_THRESHOLD", "0.30"))
+DEFAULT_IOU = float(os.getenv("YOLO_IOU_THRESHOLD", "0.40"))
 
 
 def _letterbox(img: Image.Image, target_size: int = INPUT_SIZE) -> Tuple[np.ndarray, float, float, float]:
