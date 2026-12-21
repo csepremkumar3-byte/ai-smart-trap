@@ -272,38 +272,22 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
               } hover:border-[#145334] hover:shadow-lg transition-all duration-200 cursor-pointer overflow-hidden flex flex-col justify-between group`}
             >
               <div>
-                <div className="px-4 py-3 bg-emerald-50/80 border-b border-emerald-200 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-base font-black tracking-tight text-[#145334]">
-                      {trap.id}
-                    </div>
-                    <div className="text-[11px] font-semibold text-[#55645a]">
-                      {trap.district}, {trap.state}
-                    </div>
+                <div className="px-4 py-3 bg-emerald-50/80 border-b border-emerald-200">
+                  <div className="font-mono-code text-base font-bold tracking-tight text-[#145334]">
+                    {trap.id}
                   </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-black border shrink-0 ${
-                      isReached
-                        ? 'bg-red-100 text-red-700 border-red-300'
-                        : 'bg-emerald-100 text-[#145334] border-emerald-300'
-                    }`}
-                  >
-                    ETL: {trap.etlStatus}
-                  </span>
+                  <div className="text-[11px] font-semibold text-[#55645a] mt-0.5">
+                    {trap.district}, {trap.state}
+                  </div>
                 </div>
 
-                {/* Daily Catch Callout */}
+                {/* Latest Updated Pink Bollworm Count */}
                 <div className="px-4 py-3 flex items-center justify-between border-b border-[#edf2ec] bg-white">
-                  <div>
-                    <span className="text-xs font-black text-[#145334] uppercase tracking-wider block">
-                      Pink Bollworm (Today)
-                    </span>
-                    <span className="text-[10.5px] font-semibold text-[#78887e]">
-                      Sheet Total: {trap.rawMothCount} • Batch #{trap.currentBatchId}
-                    </span>
-                  </div>
-                  <div className="text-2xl font-black text-[#145334] tracking-tight tnum">
-                    {trap.moths}
+                  <span className="text-xs font-bold text-[#145334] uppercase tracking-wider">
+                    Pink Bollworm Count
+                  </span>
+                  <div className="font-display text-2xl font-extrabold text-[#145334] tracking-tight tnum">
+                    {trap.rawMothCount}
                   </div>
                 </div>
 
@@ -311,29 +295,29 @@ export default function TrapView({ initialDistrictFilter = 'All', currentUserRol
                 <div className="p-3 bg-white divide-y divide-[#edf1ea] text-xs">
                   <div className="flex items-center justify-between py-1.5 px-1">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Temperature</span>
-                    <span className="text-xs font-extrabold text-[#111827]">{trap.temp} °C</span>
+                    <span className="text-xs font-bold text-[#111827] tnum">{trap.temp} °C</span>
                   </div>
                   <div className="flex items-center justify-between py-1.5 px-1">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Humidity</span>
-                    <span className="text-xs font-extrabold text-[#111827]">{trap.humidity} %</span>
+                    <span className="text-xs font-bold text-[#111827] tnum">{trap.humidity} %</span>
                   </div>
                   <div className="flex items-center justify-between py-1.5 px-1">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Air Pressure</span>
-                    <span className="text-xs font-extrabold text-[#111827]">{trap.pressure}</span>
+                    <span className="text-xs font-bold text-[#111827] tnum">{trap.pressure}</span>
                   </div>
                   <div className="flex items-center justify-between py-1.5 px-1">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Solar Power</span>
-                    <span className="text-xs font-extrabold text-emerald-700">{trap.battery} %</span>
+                    <span className="text-xs font-bold text-emerald-700 tnum">{trap.battery} %</span>
                   </div>
                   <div className="flex items-center justify-between py-1.5 px-1">
                     <span className="text-[11.5px] text-[#55645a] font-semibold">Last Sync</span>
-                    <span className="text-[11px] font-bold text-[#111827]">{trap.lastSync}</span>
+                    <span className="font-mono-code text-[11px] font-semibold text-[#111827] tnum">{trap.lastSync}</span>
                   </div>
                 </div>
               </div>
 
-              <div className="px-4 py-2.5 bg-[#fbfcfb] border-t border-[#edf2ec] text-center text-xs font-extrabold text-[#145334] group-hover:bg-[#f0f6f1] transition-colors">
-                Inspect YOLO Photo &amp; Sticky Liner →
+              <div className="px-4 py-2.5 bg-[#fbfcfb] border-t border-[#edf2ec] text-center text-xs font-bold text-[#145334] group-hover:bg-[#f0f6f1] transition-colors">
+                Inspect
               </div>
             </div>
           );
