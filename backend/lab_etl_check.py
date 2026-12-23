@@ -10,9 +10,9 @@ Commands (run inside ai-smart-trap-backend container):
 """
 
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 
-from db import execute, fetch_one, get_conn, init_db
+from db import execute, fetch_all, fetch_one, get_conn, init_db
 from etl import evaluate_etl_binary, get_ist_now, get_trap_day, get_trap_hour_index
 
 PRIMARY_TRAP = "IMAI036CICRH0120"
@@ -23,14 +23,27 @@ SEED_MARKER = '["__LAB_ETL_SEED__"]'
 def _refresh_trap(conn, trap_id: str) -> tuple:
     now = get_ist_now()
     today = get_trap_day(now)
-    from main import _refresh_trap_etl_summary
-
-    summary = _refresh_trap_etl_summary(conn, trap_id, ref_day=today)
-    dmap = summary["daily_counts"]
+    rows = fetch_all(
+        conn,
+        """
+        SELECT trap_day, COALESCE(SUM(net_new_moths), 0) AS total_new
+        FROM trap_captures
+        WHERE trap_id = %s
+        GROUP BY trap_day
+        """,
+        (trap_id,),
+    )
+    dmap = {date.fromisoformat(str(r["trap_day"])[:10]): int(r["total_new"] or 0) for r in rows}
     d2 = int(dmap.get(today - timedelta(days=2), 0))
     d1 = int(dmap.get(today - timedelta(days=1), 0))
     d0 = int(dmap.get(today, 0))
-    return (d2, d1, d0), summary["etl_status"]
+    etl_status = evaluate_etl_binary(dmap, today)
+    execute(
+        conn,
+        "UPDATE traps SET daily_moth_count = %s, moths = %s, etl_status = %s WHERE id = %s",
+        (d0, d0, etl_status, trap_id),
+    )
+    return (d2, d1, d0), etl_status
 
 
 def cmd_arm() -> None:
@@ -208,6 +221,38 @@ def cmd_clean() -> None:
             print(f"[CLEANED] {DEMO_TRAP} removed.")
 
 
+def cmd_reset_all() -> None:
+    """Clear all old test captures, telemetry, and dummy traps for a 100% fresh Day-1 real-moth start (preserves 11 RBAC users)."""
+    with get_conn() as conn:
+        execute(conn, "DELETE FROM trap_captures")
+        execute(conn, "DELETE FROM sticky_liner_changes")
+        execute(conn, "DELETE FROM telemetry_logs")
+        execute(conn, "DELETE FROM traps WHERE id = %s", (DEMO_TRAP,))
+        execute(
+            conn,
+            """
+            UPDATE traps
+            SET temp = 0.0,
+                humidity = 0.0,
+                pressure = 0.0,
+                battery = 0.0,
+                issue = 'None',
+                last_sync = '',
+                image_url = '',
+                annotated_image_url = '',
+                moths = 0,
+                raw_moth_count = 0,
+                daily_moth_count = 0,
+                non_target_count = 0,
+                etl_status = 'Not Reached',
+                current_batch_id = 1,
+                current_batch_max = 0,
+                status = 'Active'
+            """,
+        )
+    print("[RESET COMPLETE] All captures, telemetry, and test data cleared. Ready for Day 1 real-moth test!")
+
+
 if __name__ == "__main__":
     init_db()
     action = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
@@ -219,6 +264,8 @@ if __name__ == "__main__":
         _seed_demo_trap((10, 12, 9))
     elif action == "clean":
         cmd_clean()
+    elif action == "reset-all":
+        cmd_reset_all()
     else:
-        print("Usage: python3 lab_etl_check.py [arm | not-reached | reached | clean]")
+        print("Usage: python3 lab_etl_check.py [arm | not-reached | reached | clean | reset-all]")
         sys.exit(1)
