@@ -253,6 +253,45 @@ def cmd_reset_all() -> None:
     print("[RESET COMPLETE] All captures, telemetry, and test data cleared. Ready for Day 1 real-moth test!")
 
 
+def cmd_shift_last(days_back: int) -> None:
+    """Shift ONLY the latest real capture's date back by N days (keeps real photo, real YOLO count & real delta intact)."""
+    from datetime import datetime
+
+    with get_conn() as conn:
+        cap = fetch_one(
+            conn,
+            """
+            SELECT id, captured_at, trap_day, raw_yolo_count, net_new_moths
+            FROM trap_captures
+            WHERE trap_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (PRIMARY_TRAP,),
+        )
+        if not cap:
+            print(f"[ERROR] No real capture found for {PRIMARY_TRAP} yet. Take a photo first!")
+            sys.exit(1)
+
+        old_dt = datetime.fromisoformat(str(cap["captured_at"]))
+        old_day = date.fromisoformat(str(cap["trap_day"])[:10])
+        new_dt = old_dt - timedelta(days=days_back)
+        new_day = old_day - timedelta(days=days_back)
+
+        execute(
+            conn,
+            "UPDATE trap_captures SET captured_at = %s, trap_day = %s WHERE id = %s",
+            (new_dt.isoformat(), new_day.isoformat(), cap["id"]),
+        )
+        last3, etl = _refresh_trap(conn, PRIMARY_TRAP)
+
+    print(
+        f"[SHIFTED] Real Capture #{cap['id']} (sheet={cap['raw_yolo_count']}, +{cap['net_new_moths']} new) "
+        f"moved {old_day.isoformat()} -> {new_day.isoformat()}"
+    )
+    print(f"          Last 3 Days = {last3[0]} / {last3[1]} / {last3[2]} | ETL = {etl}")
+
+
 if __name__ == "__main__":
     init_db()
     action = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
@@ -266,6 +305,9 @@ if __name__ == "__main__":
         cmd_clean()
     elif action == "reset-all":
         cmd_reset_all()
+    elif action == "shift-last":
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+        cmd_shift_last(n)
     else:
-        print("Usage: python3 lab_etl_check.py [arm | not-reached | reached | clean | reset-all]")
+        print("Usage: python3 lab_etl_check.py [arm | not-reached | reached | clean | reset-all | shift-last <days>]")
         sys.exit(1)
