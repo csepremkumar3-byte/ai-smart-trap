@@ -627,16 +627,16 @@ export default function OverviewView({ currentUserRole }) {
             aria-labelledby="overview-etl-heading"
             className="overflow-x-auto flex-1 min-h-[290px] focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#145334]"
           >
-            <table className="w-full min-w-[500px] text-left border-collapse">
+            <table className="w-full min-w-[540px] text-left border-collapse">
               <caption className="sr-only">
-                Trap-wise Economic Threshold Level status over the last three continuous days
+                Trap-wise 4-day cumulative sheet counts, 3-day consecutive daily differences, and Economic Threshold Level status
               </caption>
               <thead className="sticky top-0 z-10 bg-[#f7faf8] border-b border-[#e4ece5]">
                 <tr className="text-[11px] font-semibold text-[#5c6e63] uppercase tracking-wider">
                   <th scope="col" className="py-3 px-4">Trap ID</th>
                   <th scope="col" className="py-3 px-3">Location</th>
-                  <th scope="col" className="py-3 px-3 text-center">Last 3 Days</th>
-                  <th scope="col" className="py-3 px-3 text-right">Today</th>
+                  <th scope="col" className="py-3 px-3 text-center">4-Day Sheet</th>
+                  <th scope="col" className="py-3 px-3 text-center">3-Day Diff (ETL)</th>
                   <th scope="col" className="py-3 px-4 text-center">ETL</th>
                 </tr>
               </thead>
@@ -650,6 +650,18 @@ export default function OverviewView({ currentUserRole }) {
                 ) : (
                   etlRows.map((row) => {
                     const isReached = row.etl_status === 'Reached';
+                    const sheetVals = Array.isArray(row.sheet_4days) ? row.sheet_4days : [0, 0, 0, row.daily_count || 0];
+                    const sheetLabels = Array.isArray(row.sheet_4days_labels) ? row.sheet_4days_labels : [];
+                    const sheetTitle = sheetLabels.length === 4
+                      ? sheetLabels.map((lbl, i) => `${lbl}: ${sheetVals[i]}`).join(' | ')
+                      : undefined;
+                    const diffVals = Array.isArray(row.diff_3days)
+                      ? row.diff_3days
+                      : [row.day_minus_2 || 0, row.day_minus_1 || 0, row.daily_count || 0];
+                    const diffLabels = Array.isArray(row.diff_3days_labels) ? row.diff_3days_labels : [];
+                    const diffTitle = diffLabels.length === 3
+                      ? diffLabels.map((lbl, i) => `${lbl}: +${diffVals[i]}`).join(' | ')
+                      : undefined;
                     return (
                       <tr key={row.trap_id} className="hover:bg-[#f8fbf9] transition-colors">
                         <th scope="row" className="py-3.5 px-4 align-middle font-normal text-left">
@@ -664,16 +676,23 @@ export default function OverviewView({ currentUserRole }) {
                           <div className="text-xs font-semibold text-[#23322a]">{row.district}</div>
                           <div className="text-[11px] font-medium text-[#73857a]">{row.state}</div>
                         </td>
-                        <td className="py-3.5 px-3 align-middle text-center font-mono-code text-xs text-[#37483e] tnum">
-                          {row.day_minus_2} / {row.day_minus_1} /{' '}
-                          <span className="font-semibold text-[#111c17]">{row.daily_count}</span>
+                        <td
+                          title={sheetTitle}
+                          className="py-3.5 px-3 align-middle text-center font-mono-code text-xs text-[#37483e] tnum whitespace-nowrap"
+                        >
+                          {sheetVals[0]} / {sheetVals[1]} / {sheetVals[2]} /{' '}
+                          <span className="font-semibold text-[#111c17]">{sheetVals[3]}</span>
                         </td>
-                        <td className="py-3.5 px-3 align-middle text-right font-display font-bold text-sm text-[#111c17] tnum">
-                          {row.daily_count}
+                        <td
+                          title={diffTitle}
+                          className="py-3.5 px-3 align-middle text-center font-mono-code text-xs text-[#145334] tnum whitespace-nowrap"
+                        >
+                          {diffVals[0]} / {diffVals[1]} /{' '}
+                          <span className="font-bold text-[#111c17]">{diffVals[2]}</span>
                         </td>
                         <td className="py-3.5 px-4 align-middle text-center">
                           <span
-                            className={`inline-block px-2.5 py-1 rounded-full text-xs font-semibold ${
+                            className={`inline-block px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${
                               isReached
                                 ? 'bg-red-50 text-red-700 border border-red-200'
                                 : 'bg-emerald-50 text-[#145334] border border-emerald-200'

@@ -126,6 +126,88 @@ def _load_daily_counts_for_trap(conn, trap_id: str) -> Dict[date, int]:
     return out
 
 
+def _load_4day_sheet_summary(
+    conn,
+    trap_id: str,
+    ref_day: date,
+    daily_counts: Dict[date, int],
+) -> Dict[str, Any]:
+    """
+    Build the exact 4-day cumulative sheet readings (d-3, d-2, d-1, d)
+    paired with the 3 consecutive daily differences (d-2, d-1, d) used for ETL.
+
+    Example matching the ICAR-CICR reference note:
+      4-Day Sheet Count : 10 / 18 / 28 / 38
+      3-Day ETL Diff    :  8 / 10 / 10
+      ETL Status        : Reached
+    """
+    start_day = ref_day - timedelta(days=3)
+    # Grab latest batch_max_after per day (and the most recent reading before start_day for carry-forward)
+    prior_row = fetch_one(
+        conn,
+        """
+        SELECT batch_id, batch_max_after
+        FROM trap_captures
+        WHERE trap_id = %s AND trap_day < %s
+        ORDER BY trap_day DESC, id DESC
+        LIMIT 1
+        """,
+        (trap_id, start_day.isoformat()),
+    )
+    rows = fetch_all(
+        conn,
+        """
+        SELECT trap_day, batch_id, batch_max_after, raw_yolo_count
+        FROM trap_captures
+        WHERE trap_id = %s AND trap_day >= %s AND trap_day <= %s
+        ORDER BY trap_day ASC, id ASC
+        """,
+        (trap_id, start_day.isoformat(), ref_day.isoformat()),
+    )
+
+    latest_by_day: Dict[date, int] = {}
+    for r in rows:
+        try:
+            d = date.fromisoformat(str(r["trap_day"])[:10])
+            # batch_max_after is monotonic high-water mark inside a batch (ignores glare dips)
+            val = r.get("batch_max_after")
+            if val is None:
+                val = r.get("raw_yolo_count") or 0
+            latest_by_day[d] = int(val)
+        except Exception:
+            continue
+
+    carry = int(prior_row["batch_max_after"] or 0) if prior_row and prior_row.get("batch_max_after") is not None else 0
+    sheet_4days: List[int] = []
+    sheet_4days_labels: List[str] = []
+    for offset in (3, 2, 1, 0):
+        d = ref_day - timedelta(days=offset)
+        if d in latest_by_day:
+            carry = latest_by_day[d]
+        sheet_4days.append(carry)
+        sheet_4days_labels.append(d.strftime("%d %b"))
+
+    diff_3days = [
+        int(daily_counts.get(ref_day - timedelta(days=2), 0)),
+        int(daily_counts.get(ref_day - timedelta(days=1), 0)),
+        int(daily_counts.get(ref_day, 0)),
+    ]
+    diff_3days_labels = [
+        (ref_day - timedelta(days=2)).strftime("%d %b"),
+        (ref_day - timedelta(days=1)).strftime("%d %b"),
+        ref_day.strftime("%d %b"),
+    ]
+
+    return {
+        "sheet_4days": sheet_4days,
+        "sheet_4days_labels": sheet_4days_labels,
+        "sheet_4days_str": " / ".join(str(x) for x in sheet_4days),
+        "diff_3days": diff_3days,
+        "diff_3days_labels": diff_3days_labels,
+        "diff_3days_str": " / ".join(str(x) for x in diff_3days),
+    }
+
+
 def _refresh_trap_etl_summary(conn, trap_id: str, ref_day: Optional[date] = None) -> Dict[str, Any]:
     """Recalculate trap's current 6 AM -> 6 AM daily count and binary Reached/Not Reached ETL."""
     today_trap_day = ref_day or get_trap_day(get_ist_now())
@@ -1078,6 +1160,7 @@ def analytics_overview(
             today_cnt = int(dmap.get(today_trap_day, 0))
             etl_status = evaluate_etl_binary(dmap, today_trap_day)
             streak = get_consecutive_days_above_threshold(dmap, today_trap_day)
+            etl_pair = _load_4day_sheet_summary(conn, tid, today_trap_day, dmap)
 
             daily_by_trap.append({
                 "trap_id": tid,
@@ -1098,6 +1181,12 @@ def analytics_overview(
                 "daily_count": today_cnt,
                 "day_minus_1": int(dmap.get(today_trap_day - timedelta(days=1), 0)),
                 "day_minus_2": int(dmap.get(today_trap_day - timedelta(days=2), 0)),
+                "sheet_4days": etl_pair["sheet_4days"],
+                "sheet_4days_labels": etl_pair["sheet_4days_labels"],
+                "sheet_4days_str": etl_pair["sheet_4days_str"],
+                "diff_3days": etl_pair["diff_3days"],
+                "diff_3days_labels": etl_pair["diff_3days_labels"],
+                "diff_3days_str": etl_pair["diff_3days_str"],
                 "consecutive_days": streak,
                 "etl_status": etl_status,  # Strictly 'Reached' or 'Not Reached'
                 "last_sync": t.get("last_sync") or "—",
@@ -1223,6 +1312,7 @@ def analytics_reports(
             weekly = build_weekly_series(dmap, end_d, num_days=7)
             monthly = build_monthly_series(dmap, end_d, num_months=1)
             etl_status = evaluate_etl_binary(dmap, end_d)
+            etl_pair = _load_4day_sheet_summary(conn, t["id"], end_d, dmap)
             if etl_status == "Reached":
                 etl_reached_traps += 1
 
@@ -1235,6 +1325,12 @@ def analytics_reports(
                 "weekly_count": weekly["total"],
                 "monthly_count": monthly["current_month_total"],
                 "range_moths": range_sum,
+                "sheet_4days": etl_pair["sheet_4days"],
+                "sheet_4days_labels": etl_pair["sheet_4days_labels"],
+                "sheet_4days_str": etl_pair["sheet_4days_str"],
+                "diff_3days": etl_pair["diff_3days"],
+                "diff_3days_labels": etl_pair["diff_3days_labels"],
+                "diff_3days_str": etl_pair["diff_3days_str"],
                 "etl_status": etl_status,
                 "status": t["status"],
                 "last_sync": t.get("last_sync") or "—",

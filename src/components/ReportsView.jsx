@@ -181,6 +181,38 @@ export default function ReportsView({ currentUserRole }) {
         ),
       },
       {
+        accessorKey: 'sheet_4days_str',
+        header: '4-Day Sheet',
+        meta: { align: 'center' },
+        cell: (info) => {
+          const row = info.row.original;
+          const labels = Array.isArray(row.sheet_4days_labels) ? row.sheet_4days_labels : [];
+          const vals = Array.isArray(row.sheet_4days) ? row.sheet_4days : [];
+          const title = labels.length === 4 ? labels.map((l, i) => `${l}: ${vals[i]}`).join(' | ') : undefined;
+          return (
+            <span title={title} className="font-mono-code text-xs text-[#37483e] tnum whitespace-nowrap">
+              {info.getValue() || '0 / 0 / 0 / 0'}
+            </span>
+          );
+        },
+      },
+      {
+        accessorKey: 'diff_3days_str',
+        header: '3-Day Diff (ETL)',
+        meta: { align: 'center' },
+        cell: (info) => {
+          const row = info.row.original;
+          const labels = Array.isArray(row.diff_3days_labels) ? row.diff_3days_labels : [];
+          const vals = Array.isArray(row.diff_3days) ? row.diff_3days : [];
+          const title = labels.length === 3 ? labels.map((l, i) => `${l}: +${vals[i]}`).join(' | ') : undefined;
+          return (
+            <span title={title} className="font-mono-code text-xs font-semibold text-[#145334] tnum whitespace-nowrap">
+              {info.getValue() || '0 / 0 / 0'}
+            </span>
+          );
+        },
+      },
+      {
         accessorKey: 'etl_status',
         header: 'ETL Status',
         meta: { align: 'center' },
@@ -260,6 +292,8 @@ export default function ReportsView({ currentUserRole }) {
       'Weekly Count',
       'Monthly Count',
       'Range Moths',
+      '4-Day Sheet Count',
+      '3-Day ETL Diff',
       'ETL Status',
       'Status',
       'Last Sync',
@@ -272,6 +306,8 @@ export default function ReportsView({ currentUserRole }) {
       d.weekly_count,
       d.monthly_count,
       d.range_moths,
+      `"${d.sheet_4days_str || '0 / 0 / 0 / 0'}"`,
+      `"${d.diff_3days_str || '0 / 0 / 0'}"`,
       d.etl_status,
       d.status,
       d.last_sync,
@@ -596,7 +632,7 @@ export default function ReportsView({ currentUserRole }) {
           aria-labelledby="reports-table-heading"
           className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#145334]"
         >
-          <table className="w-full min-w-[740px] text-left border-collapse">
+          <table className="w-full min-w-[920px] text-left border-collapse">
             <caption className="sr-only">
               Trap-wise Pink Bollworm daily, weekly, monthly counts and Economic Threshold Level status
             </caption>
@@ -651,7 +687,7 @@ export default function ReportsView({ currentUserRole }) {
             <tbody className="divide-y divide-[#edf2ed] bg-white text-sm">
               {table.getRowModel().rows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-14 text-center text-xs font-medium text-[#73857a]">
+                  <td colSpan={10} className="py-14 text-center text-xs font-medium text-[#73857a]">
                     No trap records match the selected filter.
                   </td>
                 </tr>

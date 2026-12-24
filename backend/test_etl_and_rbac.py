@@ -267,9 +267,71 @@ def test_weather_buffered_until_hourly_photo():
     print("[PASS] ESP8266 weather silently buffered & published atomically with each hourly photo upload")
 
 
+def test_4day_sheet_and_3day_diff_pair():
+    import main
+
+    def _reset_trap(conn, tid):
+        execute(conn, "DELETE FROM trap_captures WHERE trap_id = %s", (tid,))
+        execute(conn, "DELETE FROM traps WHERE id = %s", (tid,))
+        execute(
+            conn,
+            "INSERT INTO traps (id, device_sn, full_name, district, state, current_batch_id, current_batch_max) VALUES (%s, %s, %s, 'Hisar', 'Haryana', 1, 0)",
+            (tid, tid, tid),
+        )
+
+    # Case 1: Handwritten reference note (Day 1=10, Day 2=18, Day 3=28, Day 4=38 -> Diff=8/10/10 -> Reached)
+    tid1 = "REF_NOTE_01"
+    with get_conn() as conn:
+        _reset_trap(conn, tid1)
+        for day, raw in [(date(2026, 12, 21), 10), (date(2026, 12, 22), 18), (date(2026, 12, 23), 28), (date(2026, 12, 24), 38)]:
+            main._record_capture_and_run_etl(conn, tid1, datetime(day.year, day.month, day.day, 10, 0, tzinfo=IST), raw)
+        dmap1 = main._load_daily_counts_for_trap(conn, tid1)
+        pair1 = main._load_4day_sheet_summary(conn, tid1, date(2026, 12, 24), dmap1)
+        etl1 = evaluate_etl_binary(dmap1, date(2026, 12, 24))
+    assert pair1["sheet_4days"] == [10, 18, 28, 38], pair1
+    assert pair1["diff_3days"] == [8, 10, 10], pair1
+    assert etl1 == "Reached"
+
+    # Case 2: Exact live DB sequence (Dec 22=29, Dec 23=55, Dec 24=54,62,61,142,142 -> Sheet=0/29/55/142, Diff=29/26/87 -> Reached)
+    tid2 = "LIVE_SEQ_01"
+    with get_conn() as conn:
+        _reset_trap(conn, tid2)
+        for day, raw in [
+            (date(2026, 12, 22), 29),
+            (date(2026, 12, 23), 55),
+            (date(2026, 12, 24), 54),
+            (date(2026, 12, 24), 62),
+            (date(2026, 12, 24), 61),
+            (date(2026, 12, 24), 142),
+            (date(2026, 12, 24), 142),
+        ]:
+            main._record_capture_and_run_etl(conn, tid2, datetime(day.year, day.month, day.day, 11, 0, tzinfo=IST), raw)
+        dmap2 = main._load_daily_counts_for_trap(conn, tid2)
+        pair2 = main._load_4day_sheet_summary(conn, tid2, date(2026, 12, 24), dmap2)
+        etl2 = evaluate_etl_binary(dmap2, date(2026, 12, 24))
+    assert pair2["sheet_4days"] == [0, 29, 55, 142], pair2
+    assert pair2["diff_3days"] == [29, 26, 87], pair2
+    assert etl2 == "Reached"
+
+    # Case 3: Stagnant sheet (10 / 10 / 10 / 10 -> Diff=0/0/0 -> Not Reached)
+    tid3 = "STAGNANT_01"
+    with get_conn() as conn:
+        _reset_trap(conn, tid3)
+        for day in (date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23), date(2026, 12, 24)):
+            main._record_capture_and_run_etl(conn, tid3, datetime(day.year, day.month, day.day, 10, 0, tzinfo=IST), 10)
+        dmap3 = main._load_daily_counts_for_trap(conn, tid3)
+        pair3 = main._load_4day_sheet_summary(conn, tid3, date(2026, 12, 24), dmap3)
+        etl3 = evaluate_etl_binary(dmap3, date(2026, 12, 24))
+    assert pair3["sheet_4days"] == [10, 10, 10, 10], pair3
+    assert pair3["diff_3days"] == [0, 0, 0], pair3
+    assert etl3 == "Not Reached"
+    print("[PASS] 4-day sheet count + 3-day ETL diff pairing verified (reference note, live DB sequence, stagnant sheet)")
+
+
 if __name__ == "__main__":
     test_6am_to_6am_boundary()
     test_30_day_continuous_etl_case()
     test_rbac_11_roles_and_scoping()
     test_weather_buffered_until_hourly_photo()
+    test_4day_sheet_and_3day_diff_pair()
     print("ALL VERIFICATION TESTS PASSED!")
