@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import OverviewView from './components/OverviewView';
 import TrapView from './components/TrapView';
@@ -26,7 +25,6 @@ export default function App() {
 
   const [currentView, setCurrentView] = useState('overview');
   const [districtFilter, setDistrictFilter] = useState('All');
-  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
   // Validate saved JWT session against backend on page load
   useEffect(() => {
@@ -81,20 +79,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f3f5f0] flex flex-col antialiased font-sans text-[#1c2826] relative">
-      <Sidebar
-        currentView={currentView}
-        setCurrentView={setCurrentView}
-        isOpen={isDrawerOpen}
-        onClose={() => setIsDrawerOpen(false)}
-        currentUserRole={currentUserRole}
-        onLogout={handleLogout}
-      />
-
-      <main className="flex-1 w-full max-w-[1640px] mx-auto px-6 sm:px-8 lg:px-12 py-5 transition-all duration-300">
+    <div className="min-h-screen bg-[#f3f5f0] flex flex-col antialiased font-sans text-[#1c2826]">
+      <main className="flex-1 w-full max-w-[1640px] mx-auto px-6 sm:px-8 lg:px-12 py-5">
         <Header
           currentView={currentView}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
+          setCurrentView={setCurrentView}
           currentUserRole={currentUserRole}
           onLogout={handleLogout}
         />
